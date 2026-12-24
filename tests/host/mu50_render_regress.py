@@ -53,7 +53,15 @@ exits 2 with a clear message if they are missing.
 
 Usage:  python3 mu50_render_regress.py [--xg-render PATH]
         [--workdir DIR] [--keep-workdir]
-Exit: 0 pass, 1 fail, 2 environment error (no ROMs / no harness).
+Exit: 0 pass (or clean SKIP when the fixture files are absent),
+1 fail, 2 environment error (no ROMs / no harness).
+
+Fixtures are NOT committed: the source MIDIs they derive from
+(the Yamaha MU50 demo song and the Zelda 3 Boss Theme) are
+copyrighted, so tests/host/fixtures/ lives only on the machine
+that generated it. Without the fixtures this script prints SKIP
+and exits 0 -- see tests/host/README.md ("Generating fixtures
+locally") for how to make them from your own MIDI files.
 """
 import argparse
 import array
@@ -156,6 +164,18 @@ def main():
         print(f"ERROR: harness not built: {args.xg_render} "
               f"(run `make` in tests/host first)", file=sys.stderr)
         return 2
+    # Fixtures are NOT committed (their source MIDIs are
+    # copyrighted); skip cleanly instead of failing when they are
+    # absent. See tests/host/README.md for how to generate them.
+    missing = [ev for _, ev, _ in RENDERS
+               if not os.path.isfile(os.path.join(FIX, ev))]
+    if missing:
+        print("SKIP: fixture file(s) not present: "
+              + ", ".join(missing) + " -- tests/host/fixtures/ is not "
+              "committed; generate the fixtures locally from your own "
+              "MIDI files (see tests/host/README.md, \"Generating "
+              "fixtures locally\")")
+        return 0
 
     workdir = args.workdir or tempfile.mkdtemp(prefix="mu50-render-regress-")
     os.makedirs(workdir, exist_ok=True)

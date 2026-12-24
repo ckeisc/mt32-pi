@@ -37,10 +37,14 @@ Circle build, no cross toolchain.
 - `mu50_render_regress.py` -- render regression test (see
   "MU50 vs MAME regression coverage" below): Musithm fixtures
   through `xg_render`, levels vs goldens. Runs under `make check`.
+  Skips cleanly (exit 0) when the fixtures are absent.
 - `compare_mame.py` -- optional lib-vs-MAME comparison (same
   section); skips cleanly without a MAME binary, not in `make check`.
-- `fixtures/` -- small checked-in MIDI/events inputs for the two
-  scripts above (see `fixtures/README.md` for provenance).
+  Also skips cleanly when the fixtures are absent.
+- `fixtures/` -- NOT committed and NOT in this repo: the small
+  MIDI/events inputs for the two scripts above are generated
+  locally (see "Generating fixtures locally" below). Their source
+  MIDIs are copyrighted, so they must never be committed.
 - `stub/` -- Circle-API shims the engine tier needs (copied from
   the mu50-dualsplit host harnesses' engstub; test support, not
   firmware code).
@@ -104,7 +108,7 @@ the baselines.
 
 Two later bugs are pinned by render-level tests so they cannot
 come back silently. Both use the small fixtures in `fixtures/`
-(see `fixtures/README.md` for provenance); goldens are numbers
+(see "Generating fixtures locally" below); goldens are numbers
 in the scripts, never audio files.
 
 ### What each test guards
@@ -195,6 +199,46 @@ To compare two existing renders instead of re-rendering:
 ```
 python3 compare_mame.py --check ch5 --lib-pcm ch5_lib.pcm --mame-pcm ch5_mame.pcm.sink1.raw
 ```
+
+### Generating fixtures locally
+
+The fixtures are deliberately NOT in the repo: they derive from
+copyrighted source MIDIs (the Yamaha MU50 demo song "The Musithm"
+and the Zelda 3 Boss Theme), which must never be committed. Both
+regression scripts print `SKIP` and exit 0 when the fixtures are
+absent, so `make check` stays green on a bare checkout. To run the
+render checks yourself, generate the fixtures from your own copies
+of the source MIDIs with the scripts in this directory (and
+`filter_midi.py` at `scripts/dev/munt-ab/filter_midi.py`, which
+keeps all SysEx setup + tempo and drops other channels' events):
+
+```
+cd tests/host && mkdir -p fixtures
+# Musithm (full mix + channel solos). Use the 120 BPM Musithm
+# MIDI -- the events files encode its timing. The channel filter
+# is the mame-harness one (~/workspace/mame-harness/filter_midi.py);
+# the repo's scripts/dev/munt-ab/filter_midi.py is a different
+# filter and does NOT reproduce these fixtures.
+cp <your Musithm MIDI> fixtures/musithm.mid
+python3 midi_to_events.py --seconds 120 fixtures/musithm.mid fixtures/musithm_full_events.txt
+for ch in 5 8 3; do
+  python3 ~/workspace/mame-harness/filter_midi.py fixtures/musithm.mid fixtures/musithm_ch${ch}.mid $ch
+  python3 midi_to_events.py --seconds 120 fixtures/musithm_ch${ch}.mid fixtures/musithm_ch${ch}_events.txt
+done
+# Zelda 3 Boss Theme (tail check):
+cp <your Zelda MIDI> fixtures/zelda3_boss.mid
+python3 midi_to_events.py --seconds 65 fixtures/zelda3_boss.mid fixtures/zelda3_boss_events.txt
+```
+
+The channel numbers above are the MIDI channels as numbered in
+the source file (ch5 = the droning synth pad, ch8 = ElGrPno2,
+ch3 = the Gt.Pinch guitar). `fixtures/` is git-ignored so a
+locally generated set can never be committed by accident. If a
+fixture ever needs to change (new song, different filter),
+regenerate it the same way and update the goldens in
+`mu50_render_regress.py` / `compare_mame.py` from a fresh measured
+run -- never edit a golden to match a failing run without
+understanding why it moved.
 
 ### Updating goldens
 

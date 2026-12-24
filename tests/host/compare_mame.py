@@ -44,8 +44,13 @@ Usage:
   python3 compare_mame.py --check ch5 --lib-pcm old.pcm --mame-pcm old.raw
       # compare two existing renders instead of re-rendering (used to
       # demonstrate the failure mode against pre-fix PCMs)
-Exit: 0 pass (or clean SKIP when no MAME binary is given), 1 fail,
-2 environment error. No MAME binary -> SKIP, never fail.
+Exit: 0 pass (or clean SKIP when no MAME binary is given, or when
+the fixture files are absent), 1 fail, 2 environment error. No
+MAME binary -> SKIP, never fail. Fixtures are NOT committed: the
+source MIDIs they derive from are copyrighted, so
+tests/host/fixtures/ lives only on the machine that generated it;
+without them this script prints SKIP and exits 0 (see
+tests/host/README.md, "Generating fixtures locally").
 """
 import argparse
 import array
@@ -257,6 +262,29 @@ def main():
     os.makedirs(workdir, exist_ok=True)
     c = Checker()
     want = ["ch5", "musithm", "zelda"] if args.check == "all" else [args.check]
+
+    # Fixtures are NOT committed (their source MIDIs are
+    # copyrighted); skip cleanly instead of failing when they are
+    # absent. Not needed when comparing override renders.
+    if not (args.lib_pcm and args.mame_pcm):
+        needed = set()
+        if "ch5" in want:
+            needed.update(["musithm_ch5.mid", "musithm_ch5_events.txt"])
+        if "musithm" in want:
+            needed.update(["musithm.mid", "musithm_full_events.txt",
+                           "musithm_ch8.mid", "musithm_ch8_events.txt",
+                           "musithm_ch3.mid", "musithm_ch3_events.txt"])
+        if "zelda" in want:
+            needed.update(["zelda3_boss.mid", "zelda3_boss_events.txt"])
+        missing = [f for f in sorted(needed)
+                   if not os.path.isfile(os.path.join(FIX, f))]
+        if missing:
+            print("SKIP: fixture file(s) not present: "
+                  + ", ".join(missing) + " -- tests/host/fixtures/ is "
+                  "not committed; generate the fixtures locally from "
+                  "your own MIDI files (see tests/host/README.md, "
+                  "\"Generating fixtures locally\")")
+            return 0
 
     def pcm_pair(tag, midi, midi_tail, events, seconds, expect_secs):
         """Return (lib_pcm, mame_pcm), rendering unless overrides given."""
