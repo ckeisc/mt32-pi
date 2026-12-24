@@ -1621,7 +1621,8 @@ void CMT32Pi::ProcessButtonEvent(const TButtonEvent& Event)
 		// 3 s label window) only shows the current selection and does
 		// NOT switch; a press within the window runs the switch logic.
 		// Applies to the engines whose HW2 switches a config (MT32 ROM
-		// set, SoundFont); EmuSC already shows only, Nuked is unbound.
+		// set, SoundFont); EmuSC already shows only, Nuked is unbound,
+		// and MU50 shows only (it uses wave ROM, not SoundFonts).
 		const unsigned nNowTicks = CTimer::GetClockTicks();
 		const bool bArmed = m_bHW2Armed && (nNowTicks - m_nHW2LastPressTicks) < static_cast<unsigned>(Utility::MillisToTicks(3000));
 		m_bHW2Armed = true;
@@ -1647,6 +1648,17 @@ void CMT32Pi::ProcessButtonEvent(const TButtonEvent& Event)
 			// but not wired). The branch is kept so Button 2 does
 			// not fall through to the SoundFont path while
 			// Nuked-SC55 is active.
+		}
+		else if (m_pCurrentSynth == m_pMU50Synth)
+		{
+			// Button 2 is unbound for MU50: MU50 renders from
+			// wave ROM, not SoundFonts, so there is no config
+			// for HW2 to switch. Show the engine label only
+			// (mirrors EmuSC). The branch is kept so Button 2
+			// does not fall through to the SoundFont path while
+			// MU50 is active.
+			if (m_pMU50Synth)
+				m_pMU50Synth->ReportStatus();
 		}
 		else
 		{
