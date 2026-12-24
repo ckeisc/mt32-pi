@@ -99,8 +99,8 @@ public:
     std::uint8_t lfo_fmod(int chan) const noexcept { return lfo_[chan].m_fmod; }
     std::uint8_t attack_speed(int chan) const noexcept { return envelope_[chan].m_attack_speed; }
     std::uint8_t attack_level(int chan) const noexcept { return envelope_[chan].m_attack_level; }
-    std::uint8_t decay_speed(int chan) const noexcept { return envelope_[chan].m_decay_speed; }
-    std::uint8_t decay_level(int chan) const noexcept { return envelope_[chan].m_decay_level; }
+    std::uint8_t decay_speed(int chan) const noexcept { return envelope_[chan].decay_speed_r(); }
+    std::uint8_t decay_level(int chan) const noexcept { return envelope_[chan].decay_level_r(); }
     std::uint8_t reverb_level(int chan) const noexcept { return mixer_[chan].m_rev; }
     std::uint8_t dry_level(int chan) const noexcept { return mixer_[chan].m_dry; }
     std::uint8_t chorus_level(int chan) const noexcept { return mixer_[chan].m_cho; }
@@ -197,12 +197,34 @@ private:
     // --- Envelope block (HEAD envelope_block) ---
     // Attack/decay with modes ATTACK/DECAY/DECAY_DONE and a 12-bit
     // attenuation level (0 = loudest, 0xfff = silent).
+    //
+    // MAME PR #17110 (jvitkauskas, Dec 2026; open, unmerged upstream
+    // as of Dec 22, 2026) ported here:
+    //  (1) A new decay target restarts a finished decay: the envelope
+    //      latched DECAY_DONE and then ignored later decay level
+    //      writes, although the target is meant to be live. A release
+    //      writes the decay speed with bit 7 set and then the target
+    //      0xff; when the voice was already at its sustain level the
+    //      decay finished in the gap between the two writes and the
+    //      note kept sounding until the channel's next key-on.
+    //  (2) After a release (decay speed with bit 7 set), later decay
+    //      speed/level writes are held (m_next_decay_*, m_release_
+    //      state) and applied only at the next key-on, so a damped
+    //      channel whose element has a key-on delay is not raised
+    //      by the register writes for a note that never keys on
+    //      (ghost note). NOTE: the hold itself is the PR author's
+    //      assumption from what the firmware needs, not a measured
+    //      chip behaviour -- see the PR message.
     struct EnvelopeBlock {
         enum : u8 { ATTACK = 0, DECAY = 2, DECAY_DONE = 3 };
+        enum : u8 { NOT_RELEASED = 0, RELEASED = 1, DECAY_PENDING = 2 };
         u8 m_attack_speed = 0;
         u8 m_attack_level = 0;
         u8 m_decay_speed = 0;
         u8 m_decay_level = 0;
+        u8 m_next_decay_speed = 0;
+        u8 m_next_decay_level = 0;
+        u8 m_release_state = NOT_RELEASED;
         s32 m_envelope_level = 0xfff;
         u8 m_envelope_mode = DECAY_DONE;
 
@@ -214,11 +236,44 @@ private:
         void trigger_release() noexcept { m_envelope_mode = DECAY; }
         void attack_speed_w(u8 data) noexcept { m_attack_speed = data; }
         void attack_level_w(u8 data) noexcept { m_attack_level = data; }
-        void decay_speed_w(u8 data) noexcept {
-            m_decay_speed = data;
-            if (data & 0x80) m_envelope_mode = DECAY;
+        u8 decay_speed_r() const noexcept {
+            return m_release_state == DECAY_PENDING ? m_next_decay_speed : m_decay_speed;
         }
-        void decay_level_w(u8 data) noexcept { m_decay_level = data; }
+        u8 decay_level_r() const noexcept {
+            return m_release_state == DECAY_PENDING ? m_next_decay_level : m_decay_level;
+        }
+        void decay_speed_w(u8 data) noexcept {
+            // After a release, normal decay settings are for the next
+            // key on. The firmware damps a channel, writes all its
+            // registers, then keys it on later when the element has
+            // a key on delay. If the note ends before that the key
+            // on never comes, and the channel must stay silent.
+            if (data & 0x80) {
+                m_envelope_mode = DECAY;
+                m_release_state = RELEASED;
+            } else if (m_release_state != NOT_RELEASED) {
+                if (m_release_state == RELEASED) {
+                    m_next_decay_level = m_decay_level;
+                    m_release_state = DECAY_PENDING;
+                }
+                m_next_decay_speed = data;
+                return;
+            }
+            m_decay_speed = data;
+        }
+        void decay_level_w(u8 data) noexcept {
+            if (m_release_state == DECAY_PENDING) {
+                m_next_decay_level = data;
+                return;
+            }
+            // A new target restarts a decay that had reached the old
+            // one. Releases write the speed (with bit 7) then the
+            // target, and when the voice was already at its sustain
+            // level the decay is done before the target arrives.
+            if (m_envelope_mode == DECAY_DONE && data != m_decay_level)
+                m_envelope_mode = DECAY;
+            m_decay_level = data;
+        }
     };
 
     // --- Filter block (HEAD filter_block) ---

@@ -275,11 +275,20 @@ void Swp0277Core::EnvelopeBlock::clear() noexcept {
     m_attack_level = 0;
     m_decay_speed = 0;
     m_decay_level = 0;
+    m_next_decay_speed = 0;
+    m_next_decay_level = 0;
+    m_release_state = NOT_RELEASED;
     m_envelope_level = 0xfff;
     m_envelope_mode = DECAY_DONE;
 }
 
 void Swp0277Core::EnvelopeBlock::keyon() noexcept {
+    if (m_release_state == DECAY_PENDING) {
+        m_decay_speed = m_next_decay_speed;
+        m_decay_level = m_next_decay_level;
+    }
+    m_release_state = NOT_RELEASED;
+
     if (m_decay_speed & 0x80) {
         // Immediate release
         m_envelope_level = 0;
