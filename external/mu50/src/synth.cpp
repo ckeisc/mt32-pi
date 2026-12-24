@@ -31,6 +31,26 @@ void KeyOnStatus(const KeyOnRegs& r, std::uint8_t out[5]) noexcept {
     core.set_glo_level(0, r.glo);
     core.set_pan(0, r.pan);
     core.keyon(0);
+    // Ch5 release bug (Dec 2026): report the envelope as the
+    // firmware will observe it shortly after the key-on, not the
+    // silent pre-attack level. keyon() leaves a normal-mode attack
+    // at attack_level << 4 (0x3f status for attack_level 0xff), and
+    // the firmware polls the envelope byte a few ms after key-on;
+    // on hardware the attack has run by then, but the H8 runs
+    // ahead of the core (up to two render blocks in the split
+    // pipeline), so the poll can land while the key-on is still
+    // queued and the overlay returns the pre-attack 0x3f -- the
+    // firmware reads
+    // "already silent", drops the voice from its active table and
+    // never issues the decay-2 / release writes, so the voice
+    // drones at full level forever (ch5 0x25581a, decay 0x7e/0x00).
+    // 512 samples is ~one render block, the longest the overlay
+    // lives; it brings a normal attack down from max attenuation
+    // into the range the firmware treats as sounding (ch5: 0x3f ->
+    // 0x1a), while a slow attack is fairly reported mid-ramp.
+    // Bounded and cheap: the envelope step is a few integer ops,
+    // once per key-on.
+    core.step_envelope(0, 512);
     out[0] = core.filter_status(0);
     out[1] = core.envelope_status(0);
     out[2] = core.mixer_status_glo(0);

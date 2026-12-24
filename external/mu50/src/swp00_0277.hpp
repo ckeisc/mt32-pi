@@ -112,6 +112,15 @@ public:
     bool active(int chan) const noexcept { return envelope_[chan].active(); }
     // Envelope status byte (HEAD envelope_block::status), diagnostics.
     std::uint8_t envelope_status(int chan) const noexcept { return envelope_[chan].status(); }
+    // Advance one voice's envelope by `steps` samples (KeyOnStatus
+    // overlay use only): steps the envelope block with a local
+    // sample counter. Used to report the envelope as the firmware
+    // will observe it shortly after the key-on, once the attack has
+    // had a render block to run -- not the silent pre-attack level.
+    void step_envelope(int chan, unsigned steps) noexcept {
+        for (unsigned i = 0; i < steps; ++i)
+            envelope_[chan].step(i);
+    }
     // Voice-state accessors for HEAD swp00_device::state_r (register
     // 0x01 readback): filter / mixer status bytes and the device
     // sample counter.

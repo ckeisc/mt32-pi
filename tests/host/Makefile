@@ -7,8 +7,11 @@
 #     smoke          Synth smoke: ROM guards, register readback, audible voice
 #     meg_state      MegState unit test (offsets/constants/dry path)
 #     swp00_0277     Swp0277Core unit test (key-on state, DPCM, formats)
-#     keyon_test     KeyOnStatus: 7 hand-derived goldens + 4000 seeded
+#     keyon_test     KeyOnStatus: 8 hand-derived goldens + 4000 seeded
 #                    random cases vs a directly-driven scratch core
+#                    (incl. the ch5-release golden: the Musithm ch5
+#                    voice must not report max attenuation just after
+#                    key-on, or the firmware drops it unreleased)
 #     render_guards  Synth::render guards: 7 cases (null/rate/ROM)
 #
 #   Engine (full CMU50Synth + H8 firmware; needs MU50 ROMs at
