@@ -34,6 +34,13 @@ Circle build, no cross toolchain.
   (bit-identical check + RMS/max/first-mismatch stats).
 - `compare_pcm.py` -- same, for WAV files (libmu50 tool, ported).
 - `midi_to_events.py` -- MIDI -> events.txt for `xg_render`.
+- `mu50_render_regress.py` -- render regression test (see
+  "MU50 vs MAME regression coverage" below): Musithm fixtures
+  through `xg_render`, levels vs goldens. Runs under `make check`.
+- `compare_mame.py` -- optional lib-vs-MAME comparison (same
+  section); skips cleanly without a MAME binary, not in `make check`.
+- `fixtures/` -- small checked-in MIDI/events inputs for the two
+  scripts above (see `fixtures/README.md` for provenance).
 - `stub/` -- Circle-API shims the engine tier needs (copied from
   the mu50-dualsplit host harnesses' engstub; test support, not
   firmware code).
@@ -42,7 +49,8 @@ Circle build, no cross toolchain.
 
 ```
 make            # all binaries into build/
-make check      # build + run the unit tier + reg_scan
+make check      # build + run the unit tier + reg_scan + render regression test
+make render-check  # just the render regression test (~20 s)
 ```
 
 `make check` needs the MU50 ROMs for `reg_scan` (wave ROM parts +
@@ -88,3 +96,116 @@ The stress is a diagnostic, not a bit-identical gate: with a
 land at coarser timing, so split diverges from single-core. The
 number to watch is the RMS diff (and `waits=` in the DONE line);
 see the PR #15 round-2 response for the baselines.
+
+## MU50 vs MAME regression coverage
+
+Two later bugs are pinned by render-level tests so they cannot
+come back silently. Both use the small fixtures in `fixtures/`
+(see `fixtures/README.md` for provenance); goldens are numbers
+in the scripts, never audio files.
+
+### What each test guards
+
+- **PR #17110 stuck release** (MAME PR #17110, ported Dec 22):
+  a release writes decay speed with bit 7 set, then level `0xff`;
+  if the voice was already at sustain, the decay against the old
+  target finished in the gap and the new target was ignored -- the
+  note sounded until the channel's next key-on. Pinned at unit
+  level by `pr17110.cpp` (5 cases) and at render level by the
+  Zelda tail check below.
+- **ch5 KeyOnStatus 0x3F drone** (Dec 23-24): the H8 runs ahead
+  of the SWP core (in single-core mode, a whole render block
+  ahead), so it polls a voice's envelope byte shortly after
+  key-on, while the key-on is still queued; the key-on overlay
+  reported the immediate post-key-on level `0x3F` (max
+  attenuation), which the firmware reads as "already silent", so
+  it never polled the voice again and never issued its release.
+  Channel 5's long notes (decay `0x7E/0x00`) then droned at a
+  constant ~-20 dB and masked ElGrPno2 at 0:27 in the Musithm.
+  Fixed by settling the scratch envelope 512 samples in
+  `KeyOnStatus` (`external/mu50/src/synth.cpp`). Pinned at unit
+  level by the `ch5-release` golden in `keyon_test.cpp` and at
+  render level by the solo-ch5 gap checks below.
+- **ElGrPno2 masking bands**: the drone's energy at 241/605 Hz
+  buried ElGrPno2's 932 Hz line. The full-mix high-line bands
+  and the solo ch8/ch3 ratio pin the mix against MAME.
+- **Amp-sim variation send too quiet** (Dec 24): the
+  variation-routed Gt.Pinch guitar was ~+8 dB too quiet in both
+  engines (MEG amp-sim is a pass-through for this program, so the
+  shortfall was in the voice send). Fixed by not including m_cglo
+  in the variation send (`external/mu50/src/swp00_0277.cpp`,
+  `MixerBlock::step`; a deliberate deviation from MAME -- see the
+  comment there for evidence and uncertainty). Pinned at render
+  level by the re-centered goldens below: full 241 Hz -67.4 dB,
+  full 605 Hz -65.3 dB, solo ch8/ch3 ratio -11.2 dB (ch3 +8.1 dB,
+  ch8 bit-identical). The ratio intentionally no longer matches
+  MAME (-3.1 dB): lib now matches the hardware MU50 recording,
+  MAME does not.
+
+### `make check` render test (no MAME needed)
+
+```
+make render-check        # ~20 s; also runs as the last step of `make check`
+python3 mu50_render_regress.py [--keep-workdir]
+```
+
+Renders 4 short fixtures through `xg_render` (single-core,
+filter0277=1, 10 s boot) and checks 14 levels (stdlib only, no
+numpy). The discriminating check is the solo-ch5 gap: song
+30-65 s must be at/below -80 dB (post-fix -90.3 dB, the DC floor;
+pre-fix -18.5 dB constant drone). The full-mix bands and the
+ch8/ch3 ratio pin the mix but do NOT discriminate the ch5 bug on
+their own (pre-fix bands were 241 -69.0 / 605 -71.6 / 808 -68.8 /
+932 -74.3 dB, all inside the +/-3 dB bands) -- if only the gap
+checks fail, the drone is back. Needs the MU50 ROMs at
+`$HOME/roms/yamaha` (same requirement as `reg_scan`); exits 2
+with a clear message without them.
+
+### Optional MAME comparison (not in `make check`)
+
+```
+MAME_MU50_BIN=/path/to/mu50trace python3 compare_mame.py [--check all|ch5|musithm|zelda]
+python3 compare_mame.py            # no MAME binary -> clean SKIP, exit 0
+```
+
+Renders the same inputs through MAME and libmu50 and compares
+per-5 s RMS (systematic +8.0 dB lib-louder gap, tolerance
++4..+12 dB), the full-mix high-line integrated bands (tolerance
+0..+20 dB over MAME -- a smoke-level closeness check, not a
+discriminator; single-bin DFT was dropped after MAME run-to-run
+jitter moved the 808 Hz gap from +5.9 to +25.4 dB), the ch8/ch3
+ratio (lib - MAME in [-10.1,-6.1] dB since the Dec 24 amp-sim fix:
+lib -11.2 dB, MAME -3.1 dB -- lib's guitar matches hardware now), and the Zelda tail (song 54-64 s
+<= -80 dB in both engines). Timeline
+alignment: lib PCM is 48 kHz, MAME PCM is 44.1 kHz; song time
+maps linearly in each file as file = 10 s boot + song, at that
+file's own rate. The MAME binary must have PR #17110 applied
+(rebuild with `~/workspace/pr17110/build_fullpr.sh`; the Dec 23
+post-PR binary is
+`~/workspace/pr17110/mu50trace_post_pr17110`) -- a pre-PR MAME
+fails its own side of the Zelda tail check, which is the script
+catching a stale MAME, not a lib regression. MAME ROMs default
+to `~/workspace/mame-harness/roms` (`MAME_MU50_ROMPATH`).
+
+To compare two existing renders instead of re-rendering:
+
+```
+python3 compare_mame.py --check ch5 --lib-pcm ch5_lib.pcm --mame-pcm ch5_mame.pcm.sink1.raw
+```
+
+### Updating goldens
+
+Goldens are numbers recorded from measured renders, with their
+provenance in the script headers. To update one deliberately:
+
+1. Re-run the failing test and confirm the new value by an
+   independent measurement (the analysis scripts in
+   `~/workspace/ch5-fix/` / `~/workspace/pr17110/`, or a fresh
+   MAME render through `compare_mame.py`).
+2. Change the golden AND its comment (value, date, what changed
+   and why), in the same commit as the code change that moved it.
+3. Never widen a tolerance to make a failing run pass without
+   understanding why it moved -- a moved golden is a signal, not
+   noise. In particular the solo-ch5 gap must stay at/below
+   -80 dB: anything above that is the drone returning, not a
+   calibration drift.

@@ -13,6 +13,15 @@
 #                    voice must not report max attenuation just after
 #                    key-on, or the firmware drops it unreleased)
 #     render_guards  Synth::render guards: 7 cases (null/rate/ROM)
+#     mu50_render_regress (script, run by `make check` after the
+#                    binaries above): renders the Musithm fixtures
+#                    through xg_render and checks levels against
+#                    goldens -- the solo-ch5 30-65 s gap must be
+#                    silent (the ch5-drone gate), full-mix high-line
+#                    bands + ch8/ch3 ratio pin the mix. See README.md.
+#     compare_mame.py (OPTIONAL, not in `make check`): same inputs
+#                    through a MAME mu50trace binary (MAME_MU50_BIN)
+#                    for a direct lib-vs-MAME comparison.
 #
 #   Engine (full CMU50Synth + H8 firmware; needs MU50 ROMs at
 #   $HOME/roms/yamaha, found via the engstub fatfs mapping):
@@ -105,6 +114,13 @@ check: unit engine
 	./$(BUILD)/render_guards
 	./$(BUILD)/pr17110
 	./$(BUILD)/reg_scan
+	$(MAKE) render-check
+
+# Render regression test: Musithm fixtures through xg_render, levels
+# vs goldens (ch5-drone gate + full-mix bands + ch8/ch3 ratio).
+# No MAME dependency; needs the MU50 ROMs like reg_scan. ~20 s.
+render-check: $(BUILD)/xg_render
+	python3 mu50_render_regress.py
 
 clean:
 	rm -rf $(BUILD)

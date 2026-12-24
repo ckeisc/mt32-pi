@@ -610,8 +610,30 @@ void Swp0277Core::MixerBlock::step(s32 sample, u16 envelope, u16 tremolo,
     rev   += volume_apply(base + (m_rev << 4), sample);
     cho_l += volume_apply(base + (m_cho << 4) + m_cpanl, sample);
     cho_r += volume_apply(base + (m_cho << 4) + m_cpanr, sample);
-    var_l += volume_apply(base + (m_var << 4) + m_cpanl, sample);
-    var_r += volume_apply(base + (m_var << 4) + m_cpanr, sample);
+    // Variation send: unlike MAME HEAD (and the other three sends),
+    // the variation send does NOT include the global level m_cglo.
+    //
+    // Evidence (The Musithm, Gt.Pinch, song 27-30 s, hardware MU50
+    // demo recording vs MAME/libmu50): the variation-routed guitar
+    // is ~+8 dB too quiet in both engines, constant from note onset
+    // through the 4.4 s sustain, across harmonics 554/1108/1662/
+    // 2216 Hz, while dry-routed voices (ElGrPno2, ch5) match. The
+    // MEG amp-sim stage itself is a pass-through for this program
+    // (dry 474/512, gate 0, distortion ~24 dB down), so the
+    // shortfall is in the voice send, not the effect. Removing
+    // m_cglo (glo 0x16 -> 352 level units) from the variation send
+    // predicts +8.0 dB (volume_apply is exponential in level) and
+    // renders 554 Hz rel -18.5 dB vs -18.3 dB device (was -24.6 dB).
+    //
+    // Uncertainty: this is a chip-behaviour judgement call. MAME
+    // applies m_cglo to all four sends; no MU50/MU100R manual text
+    // pins the variation tap point. Scoped to the variation send
+    // only; dry/reverb/chorus sends, envelope, filter, DPCM and the
+    // MEG are untouched. If a future var-routed non-guitar voice
+    // measures hot, revisit here first.
+    u16 var_base = static_cast<u16>(envelope + tremolo);
+    var_l += volume_apply(var_base + (m_var << 4) + m_cpanl, sample);
+    var_r += volume_apply(var_base + (m_var << 4) + m_cpanr, sample);
 
     if (m_cglo < m_tglo)
         m_cglo++;
