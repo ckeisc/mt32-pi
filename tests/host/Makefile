@@ -53,7 +53,7 @@ ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
 BUILD := build
 
 UNIT_BINS := $(BUILD)/smoke $(BUILD)/meg_state $(BUILD)/swp00_0277 \
-             $(BUILD)/keyon_test $(BUILD)/render_guards
+             $(BUILD)/keyon_test $(BUILD)/render_guards $(BUILD)/pr17110
 ENGINE_BINS := $(BUILD)/reg_scan $(BUILD)/xg_render $(BUILD)/meg_offsets
 
 .PHONY: all unit engine check clean gates stress
@@ -82,6 +82,9 @@ $(BUILD)/keyon_test: keyon_test.cpp $(LIBMU50) | $(BUILD)
 $(BUILD)/render_guards: render_guards.cpp $(LIBMU50) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(LIBINC) -o $@ render_guards.cpp $(LIBMU50)
 
+$(BUILD)/pr17110: pr17110.cpp $(ROOT)/external/mu50/src/swp00_0277.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(LIBINC) -o $@ pr17110.cpp $(ROOT)/external/mu50/src/swp00_0277.cpp
+
 $(BUILD)/reg_scan: reg_scan.cpp $(ENGINE) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ reg_scan.cpp $(ENGINE)
 
@@ -97,6 +100,7 @@ check: unit engine
 	./$(BUILD)/swp00_0277
 	./$(BUILD)/keyon_test
 	./$(BUILD)/render_guards
+	./$(BUILD)/pr17110
 	./$(BUILD)/reg_scan
 
 clean:
