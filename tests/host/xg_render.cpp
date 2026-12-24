@@ -1,19 +1,25 @@
 // xg_render -- render the first N seconds of a MIDI file through the real
-// MU50 engine (CMU50Synth + H8 firmware + libmu50) on the host, single-core
-// mode, with a selectable filter mode. Modelled on eng_test.cpp.
+// MU50 engine (CMU50Synth + H8 firmware + libmu50) on the host, always
+// in split (dual-core) mode, with a selectable filter mode. Modelled
+// on eng_test.cpp. Split is the only mode: the single-core path was
+// removed Dec 24, 2026 (MU50 always runs split on the Pi, and the
+// split render was proven bit-identical to single-core that day, so
+// no mode switch remains to compare against). The harness asserts
+// split mode in its stderr lines (mode=split) so a future
+// single-core reintroduction fails loudly rather than silently.
 // Ported into the repo (tests/host) for PR #15 round 2, issue 1: the
-// bit-identical split-vs-single gates and the tiny-queue stress were
-// previously run from a scratch copy outside the repo. Additions over
-// the scratch version: an optional FIFO-cap argument (SetWEventFifoCapForTest,
-// 0 = full cap) for the tiny-queue stress, and wq_full_waits in the DONE
-// line so the stress numbers are printed by the harness itself.
-// Usage: xg_render <events.txt> <out.pcm> <seconds> <filter0277 0|1> [bootsec]
+// tiny-queue stress was previously run from a scratch copy outside
+// the repo. Additions over the scratch version: an optional FIFO-cap
+// argument (SetWEventFifoCapForTest, 0 = full cap) for the
+// tiny-queue stress, and wq_full_waits in the DONE line so the stress
+// numbers are printed by the harness itself.
+// Usage: xg_render <events.txt> <out.pcm> <seconds> <filter0277 0|1> [bootsec] [cap]
 //   events.txt: lines "<frame> SHORT <status> <d1> <d2>" or "<frame> SYSEX <hex>"
 //   out.pcm: raw s16 stereo interleaved at 48 kHz.
 //   bootsec: seconds of silence rendered before the first event is fed,
 //   to let the H8 firmware finish booting (default 10). The MIDI clock
 //   starts after the boot lead-in.
-//   split 0|1 (default 0); cap: W-event FIFO cap for the stress (default 0).
+//   cap: W-event FIFO cap for the stress (default 0 = full cap).
 // ROMs are found via the engstub fatfs mapping (SD:/roms/yamaha -> $HOME/roms/yamaha).
 // Events files are generated from a MIDI with midi_to_events.py in this dir.
 #include <cstdio>
@@ -50,7 +56,7 @@ int hexval(int c) {
 
 int main(int argc, char **argv) {
   if (argc < 5) {
-    std::fprintf(stderr, "usage: xg_render <events.txt> <out.pcm> <seconds> <filter0277 0|1> [bootsec] [split 0|1] [cap 0]\n");
+    std::fprintf(stderr, "usage: xg_render <events.txt> <out.pcm> <seconds> <filter0277 0|1> [bootsec] [cap 0]\n");
     return 2;
   }
   const char *evfile = argv[1];
@@ -58,8 +64,7 @@ int main(int argc, char **argv) {
   const double seconds = std::atof(argv[3]);
   const bool filter0277 = std::atoi(argv[4]) != 0;
   const double bootsec = argc > 5 ? std::atof(argv[5]) : 10.0;
-  const bool split = argc > 6 ? std::atoi(argv[6]) != 0 : false;
-  const unsigned cap = argc > 7 ? static_cast<unsigned>(std::atoi(argv[7])) : 0;
+  const unsigned cap = argc > 6 ? static_cast<unsigned>(std::atoi(argv[6])) : 0;
   const unsigned boot_frames = (unsigned)(bootsec * 48000.0);
 
   FILE *evf = std::fopen(evfile, "r");
@@ -102,8 +107,8 @@ int main(int argc, char **argv) {
     evs.push_back(e);
   }
   std::fclose(evf);
-  std::fprintf(stderr, "loaded %zu events, filter0277=%d, seconds=%.1f, boot=%.1fs, split=%d, cap=%u\n",
-               evs.size(), filter0277 ? 1 : 0, seconds, bootsec, split ? 1 : 0, cap);
+  std::fprintf(stderr, "loaded %zu events, filter0277=%d, seconds=%.1f, boot=%.1fs, mode=split, cap=%u\n",
+               evs.size(), filter0277 ? 1 : 0, seconds, bootsec, cap);
   // Offset all event frames by the boot lead-in so the firmware is up
   // before the first event arrives.
   for (auto &e : evs) e.frame += boot_frames;
@@ -114,7 +119,6 @@ int main(int argc, char **argv) {
   CDiagLog::SetLogFile(logfile);
 
   CMU50Synth synth(48000, 1.0f, TMU50Resampler::Cubic);
-  if (split) synth.SetSplitMode(true);
   if (cap != 0) synth.SetWEventFifoCapForTest(cap);
   if (!synth.Initialize()) {
     std::fprintf(stderr, "Initialize failed\n");
@@ -122,17 +126,16 @@ int main(int argc, char **argv) {
   }
   synth.SetFilter0277(filter0277);
 
-  // Split mode: SWP worker thread renders blocks on demand.
+  // SWP worker thread renders blocks on demand (split mode is
+  // the only mode; without this thread no block is ever rendered
+  // and AdvanceH8 wedges once the 16-slot publish queue fills).
   std::atomic<bool> stop{false};
-  std::thread worker;
-  if (split) {
-    worker = std::thread([&] {
-      while (!stop.load(std::memory_order_acquire)) {
-        synth.PCMTaskIteration();
-        std::this_thread::yield();
-      }
-    });
-  }
+  std::thread worker([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      synth.PCMTaskIteration();
+      std::this_thread::yield();
+    }
+  });
 
   const unsigned kTotalFrames = boot_frames + (unsigned)(seconds * 48000.0);
   const unsigned kBlock = 512;
@@ -174,11 +177,9 @@ int main(int argc, char **argv) {
                nsamp ? std::sqrt(sumsq / nsamp) : 0.0,
                synth.IsActive() ? 1 : 0,
                (unsigned long long)synth.GetWqFullWaits());
-  if (split) {
-    synth.ParkSwp();
-    stop.store(true, std::memory_order_release);
-    if (worker.joinable()) worker.join();
-  }
+  synth.ParkSwp();
+  stop.store(true, std::memory_order_release);
+  if (worker.joinable()) worker.join();
   std::fclose(pcmfile);
   std::fclose(logfile);
   return 0;

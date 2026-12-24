@@ -99,24 +99,20 @@ public:
 
 	// H8 hook targets, called from the file-local hook functions in
 	// mu50synth.cpp. Public only because the file-local hooks cannot
-	// call private methods. M1: writes push cycle-stamped events
-	// into the W-event FIFO (drained before each block render);
-	// reads drain first, then read live register state, so no read
-	// ever observes a stale register. M2 split mode: writes push
-	// (waiting on full, never dropping) and update the audio-side
-	// shadow; reads use pending-scan newest-wins with the shadow as
-	// fallback, and never touch live SWP state (SWP-thread-owned).
+	// call private methods. Writes push cycle-stamped events into
+	// the W-event FIFO (waiting on full, never dropping) and update
+	// the audio-side shadow; reads use pending-scan newest-wins
+	// with the shadow as fallback, and never touch live SWP state
+	// (SWP-thread-owned).
 	void OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData);
 	u8 OnH8SwpRead(u16 nAddr);
 	// SCI1 RDR read by the firmware (see OnH8Sci1RdrRead).
 	void OnH8Sci1RdrRead();
 
-	// M2 split-mode API (host harness + M4 PCMTask dispatch). The
+	// Split-mode API (host harness + M4 PCMTask dispatch). The
 	// worker thread calls PCMTaskIteration() unconditionally in a
 	// loop; gating is inside -- never gate the call on the active
 	// flag, or the park ack deadlocks (Nuked wedge rule).
-	// SetSplitMode must be called before the SWP thread starts.
-	void SetSplitMode(bool bSplit);
 	// Route A hybrid (test): select the MAME 0.277 filter behaviours
 	// (sweep + cutoff cap) in the SWP00 core. Call before the SWP
 	// thread starts; afterwards the flag is read-only.
@@ -133,11 +129,11 @@ public:
 	u64 GetConsumed();
 	u64 GetUnderrunFrames(); // cumulative silence-inserted pulls
 	// M4 switch park/reactivate (mirror Nuked's SplitActivate /
-	// SplitDeactivate, called from CMT32Pi::SwitchSynth). No-ops
-	// when split mode is off. Deactivate parks the SWP worker and
-	// waits for audio-idle; on timeout it unparks and proceeds
-	// (worker stays live but idle-draining -- safe, since the
-	// switch already moved m_pCurrentSynth).
+	// SplitDeactivate, called from CMT32Pi::SwitchSynth).
+	// Deactivate parks the SWP worker and waits for audio-idle;
+	// on timeout it unparks and proceeds (worker stays live but
+	// idle-draining -- safe, since the switch already moved
+	// m_pCurrentSynth).
 	void SplitActivate();
 	void SplitDeactivate();
 	bool SplitQueuesQuiescent();
@@ -157,18 +153,15 @@ private:
 	bool ReadFile(const char* pPath, u8* pBuffer, size_t nSize);
 
 	// Renders libmu50 native-rate (44.1 kHz) frames into pOutBuffer,
-	// resampling to the engine's output rate. Single-core mode:
-	// caller must hold m_Lock (advances the resampler position and
-	// uses the scratch buffers). Split mode: m_Lock is NOT held
-	// (audio thread owns H8 + resampler; SWP thread owns registers).
+	// resampling to the engine's output rate. Lag-2 pipeline (see
+	// the .cpp): the SWP thread renders block N while the audio
+	// thread advances block N+1. m_Lock is NOT held (audio thread
+	// owns H8 + resampler; SWP thread owns registers).
 	void RenderResampled(float* pOutBuffer, size_t nFrames);
 
-	// Split-mode RenderResampled (lag-2 pipeline, see the .cpp).
-	void RenderResampledSplit(float* pOutBuffer, size_t nFrames);
-
 	// Resample one pulled native block: activity + peak scans, cubic
-	// interpolation, prev/leftover carry update. Extracted verbatim
-	// from M1's RenderResampled body. m_NativeScratch must hold
+	// interpolation, prev/leftover carry update. Shared by the
+	// split render loop. m_NativeScratch must hold
 	// nNativeRender frames on entry. Returns the new fractional
 	// carry. Audio-thread only.
 	double ResamplePulledBlock(float* pOutBuffer, size_t nOutDone, size_t nBlockOut, double dBlockStart, size_t nNativeRender);
@@ -190,18 +183,13 @@ private:
 	void ResetResamplerState();
 
 	// Advance the H8 by the emulated cycles for nNativeFrames of
-	// audio (10 MHz / 44.1 kHz). Single-core mode: caller must hold
-	// m_Lock. Split mode: no m_Lock; drains the MIDI staging queue
-	// first, then steps and publishes the block.
+	// audio (10 MHz / 44.1 kHz). No m_Lock; drains the MIDI staging
+	// queue first, then steps and publishes the block.
 	void AdvanceH8(size_t nNativeFrames);
 
 	// Apply pending W-event FIFO records up to a producer in-index
-	// snapshot (block publish bound). Single-core DrainWEvents()
-	// drains everything (snapshot = current in-index). SWP-thread
-	// only in split mode; single-core only in single mode -- never
-	// concurrent, since modes are exclusive.
+	// snapshot (block publish bound). SWP-thread only.
 	void DrainWEventsUpTo(size_t nSnap);
-	void DrainWEvents();
 
 	// Stale-snapshot guard (review round 2, issue 2): is the producer
 	// in-index snapshot nSnap still ahead of the consumer's
@@ -234,9 +222,7 @@ private:
 	// at its offset instead of draining up front, so a
 	// damp-then-key-on pair in one block gets samples for the damp
 	// to act. nFifoSnap bounds which writes belong to this block:
-	// the live in-index for single-core (the H8 is not running
-	// during the loop, so it is stable), the published block's
-	// snapshot for split mode. RenderChunk renders one segment of
+	// the published block's snapshot. RenderChunk renders one segment of
 	// nChunk frames starting at frame nDone and returns false on
 	// render failure; it is called once per segment (never per
 	// frame).
@@ -263,7 +249,7 @@ private:
 	// Queue one short message's bytes into SCI1 RX (Nuked byte-length
 	// rules: 2 bytes for 0xC0/0xD0 channel messages, 3 otherwise;
 	// 2 for 0xF1/0xF3, 3 for 0xF2, 1 for other system messages).
-	// Caller must hold m_Lock.
+	// Audio thread only (called from DrainMidiStage).
 	void QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2);
 
 	libmu50::Synth* m_pSynth;
@@ -274,7 +260,7 @@ private:
 	mu50h8::Mu50H8* m_pH8;
 	std::vector<u8> m_FirmwareROM;
 
-	// H8 advance state (caller must hold m_Lock)
+	// H8 advance state (audio thread only)
 	double m_dH8CycleCarry; // fractional emulated cycles into the next block
 	bool m_bH8Halted;       // sticky: H8 stopped on an illegal opcode
 
@@ -287,8 +273,9 @@ private:
 	bool m_bSustain;
 	bool m_bSustainedNotes;
 
-	// Diag window stats: accumulated under m_Lock in Render, flushed
-	// in UpdateLCD outside the lock (mirrors the Nuked window line).
+	// Diag window stats: accumulated in Render (audio thread),
+	// flushed in UpdateLCD outside the lock (mirrors the Nuked
+	// window line).
 	u64 m_nDiagWindowStartUs;
 	u64 m_nDiagCalls;
 	u64 m_nDiagTotalUs;
@@ -306,8 +293,8 @@ private:
 	u64 m_nDiagSciRead;
 	u64 m_nDiagSwpWrites;
 	int m_nDiagNativePeak;
-	// M3: audio-thread wait spin time inside ResamplePendingFront
-	// (split mode), windowed like the other diag stats. The window
+	// M3: audio-thread wait spin time inside ResamplePendingFront,
+	// windowed like the other diag stats. The window
 	// line's audio load is total Render time minus this wait.
 	u64 m_nDiagWaitUs;
 	// M3: last reported cumulative underrun count, for the window
@@ -369,22 +356,19 @@ private:
 	TMU50Resampler m_Resampler;
 	s32 m_FirHistory[32][2];
 
-	// M1: W-event FIFO + native sample ring (single-core refactor;
-	// no cores yet). The audio core pushes cycle-stamped W records
-	// in OnH8SwpWrite and drains them itself before each block
-	// render; RenderResampled pulls native frames from the ring
-	// instead of using render() output directly. FIFO indices
-	// mirror CRingBuffer's convention (full = (in+1)&mask == out,
-	// usable 4095); M0 measured worst block burst 602 and worst
-	// render-chunk burst 2440, both inside capacity. Ring element
-	// mirrors Nuked's TSplitSample shape; M1 fill never exceeds
-	// one block (<= 1024 frames) against 16384 capacity.
-	// M2: the same FIFO becomes the SPSC cross-core queue (audio
-	// pushes, SWP drains; __atomic indices, 64-byte line split in
-	// mu50spsc.h). m_nWEventFifoCap is the usable-entry cap for
-	// the full check (default 4095 = the whole ring; the tiny-FIFO
-	// stress test lowers it -- indices still wrap through all 4096
-	// slots, so wrap semantics are exercised even at a small cap).
+	// W-event FIFO + native sample ring. The FIFO is the SPSC
+	// cross-core queue (audio pushes cycle-stamped W records in
+	// OnH8SwpWrite, SWP drains them; __atomic indices, 64-byte
+	// line split in mu50spsc.h). FIFO indices mirror CRingBuffer's
+	// convention (full = (in+1)&mask == out, usable 4095);
+	// worst block burst 602 and worst render-chunk burst 2440,
+	// both inside capacity. Ring element mirrors Nuked's
+	// TSplitSample shape; ring fill never exceeds one block
+	// (<= 1024 frames) against 16384 capacity.
+	// m_nWEventFifoCap is the usable-entry cap for the full check
+	// (default 4095 = the whole ring; the tiny-FIFO stress test
+	// lowers it -- indices still wrap through all 4096 slots, so
+	// wrap semantics are exercised even at a small cap).
 	struct TWEvent
 	{
 		u64 nCycle;
@@ -395,8 +379,8 @@ private:
 	mu50spsc::TSpscQueue<TWEvent, kWEventFifoSize> m_WEventFifo;
 	size_t m_nWEventFifoCap;
 	// Audio-side shadow of last-written SWP values (full 0x000-0x7ff
-	// window), updated on every push in both modes. Split-mode read
-	// fallback (see OnH8SwpRead): for side-effect-free control
+	// window), updated on every push. Read fallback (see
+	// OnH8SwpRead): for side-effect-free control
 	// registers the shadow is exact, and it is audio-local, so no
 	// live-state race and no tear window between the two bytes of a
 	// 16-bit bus read (the hook is per-byte; the seqlock retry the
@@ -484,8 +468,8 @@ private:
 	// (chan*2 + (reg == 0x2f)). The shadow seeds glo/pan at 0xff
 	// (the MixerBlock's effective reset target, needed by the
 	// key-on overlay), but the core's channel_regs reset them to
-	// 0 -- so a split-mode read of a never-written 0x2e/0x2f
-	// must return 0x00, not the shadow's 0xff (see OnH8SwpRead).
+	// 0 -- so a read of a never-written 0x2e/0x2f must return
+	// 0x00, not the shadow's 0xff (see OnH8SwpRead).
 	// Audio thread only; set in OnH8SwpWrite, read in OnH8SwpRead.
 	u64 m_nGloPanWrittenMask = 0;
 	// Finding 3: Route A hybrid flag, audio-side copy for the
@@ -499,8 +483,8 @@ private:
 		s32 nRight;
 	};
 	CRingBuffer<TNativeFrame, 16384> m_NativeRing;
-	// M2 split-mode published blocks (SPSC: audio publishes, SWP
-	// pops). nFifoSnap is the W-FIFO in-index at publish time: the
+	// Published blocks (SPSC: audio publishes, SWP pops).
+	// nFifoSnap is the W-FIFO in-index at publish time: the
 	// SWP core drains exactly up to it, so a block's render applies
 	// exactly that block's writes even when the audio core has run
 	// ahead (index bound, not cycle bound -- exact by construction).
@@ -523,7 +507,7 @@ private:
 		u64 nCycles;
 	};
 	mu50spsc::TSpscQueue<TPublishedBlock, 16> m_PublishedBlocks;
-	// M2 MIDI staging (split mode only): MIDI-thread produces,
+	// MIDI staging: MIDI-thread produces,
 	// audio drains at each AdvanceH8. Kind 0 = SysEx byte (nB0),
 	// 1 = short message (nB0/nB1/nB2), 2 = AllSoundOff control.
 	// Staging (not a spinlock around the H8's SCI queue) is the
@@ -541,9 +525,9 @@ private:
 	mu50spsc::TSpscQueue<TMidiStage, 1024> m_MidiStage;
 	// Cross-thread counters (M2/M3 diag names): __atomic access
 	// everywhere. Plain u64 fields + builtins, no <atomic>, so this
-	// header stays Circle-compatible. ring drops must stay 0 and
-	// wq_full_waits must stay 0 at E1M1 load (M2 turns M1's
-	// synchronous full-FIFO drains into backpressure waits).
+	// header stays Circle-compatible. Ring drops must stay 0 and
+	// wq_full_waits must stay 0 at E1M1 load (a full FIFO makes
+	// the H8 thread wait -- backpressure, never a drop).
 	u64 m_nRingDrops;
 	u64 m_nWqFullWaits;
 	u64 m_nBlockWaits;
@@ -554,16 +538,14 @@ private:
 	// Audio-only cycle span of the last AdvanceH8 call (Finding 2):
 	// H8 cycles at the start of the advance, and cycles actually
 	// advanced (0 when halted or when the advance was carry-only).
-	// Single-core RenderResampled maps W events to frame offsets
-	// from this span; split mode carries the same span in the
-	// published block.
+	// The published block carries the same span (see
+	// TPublishedBlock).
 	u64 m_nLastAdvanceStartCycle;
 	u64 m_nLastAdvanceCycles;
 	// M3 split diag + true underruns (__atomic access everywhere):
 	// m_nUnderrunFrames counts every ring-empty-at-pull silence
-	// insertion (split pull shortfall + park-abort silence +
-	// single-core short pull, which M1 mislabeled a ring drop --
-	// drops are enqueue-side only). It is cumulative; UpdateLCD
+	// insertion (pull shortfall + park-abort silence; drops are
+	// enqueue-side only). It is cumulative; UpdateLCD
 	// reports the per-window delta on the window line. SWP render
 	// time and ring high-water feed the split line's per-core pct
 	// and max-lag fields. m_nAbortSeq is the park-abort generation
@@ -577,10 +559,9 @@ private:
 	u64 m_nNextPublishSeq;  // audio-only
 	u64 m_nLastPublishedSeq; // audio-only: seq of block just published
 	bool m_bLastPublishOk; // audio-only: last publish succeeded
-	bool m_bSplitMode;       // set before SWP thread starts, then RO
 	bool m_bSwpActive;       // false = parked (__atomic)
 	bool m_bSwpParkAck;      // SWP set (__atomic)
-	bool m_bAudioBusy;       // audio in RenderResampledSplit (__atomic)
+	bool m_bAudioBusy;       // audio in RenderResampled (__atomic)
 	// Resampler reset pending (review fix, round 4): set by
 	// SplitActivate on core 0 (__atomic RELEASE), performed and
 	// cleared by the audio thread at the top of its next Render

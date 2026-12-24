@@ -7,23 +7,36 @@
 #     smoke          Synth smoke: ROM guards, register readback, audible voice
 #     meg_state      MegState unit test (offsets/constants/dry path)
 #     swp00_0277     Swp0277Core unit test (key-on state, DPCM, formats)
-#     keyon_test     KeyOnStatus: 7 hand-derived goldens + 4000 seeded
+#     keyon_test     KeyOnStatus: 8 hand-derived goldens + 4000 seeded
 #                    random cases vs a directly-driven scratch core
+#                    (incl. the ch5-release golden: the Musithm ch5
+#                    voice must not report max attenuation just after
+#                    key-on, or the firmware drops it unreleased)
 #     render_guards  Synth::render guards: 7 cases (null/rate/ROM)
+#     mu50_render_regress (script, run by `make check` after the
+#                    binaries above): renders the Musithm fixtures
+#                    through xg_render and checks levels against
+#                    goldens -- the solo-ch5 30-65 s gap must be
+#                    silent (the ch5-drone gate), full-mix high-line
+#                    bands + ch8/ch3 ratio pin the mix. See README.md.
+#     compare_mame.py (OPTIONAL, not in `make check`): same inputs
+#                    through a MAME mu50trace binary (MAME_MU50_BIN)
+#                    for a direct lib-vs-MAME comparison.
 #
 #   Engine (full CMU50Synth + H8 firmware; needs MU50 ROMs at
 #   $HOME/roms/yamaha, found via the engstub fatfs mapping):
 #     reg_scan       split-mode register readback scan: 896 never-written
 #                    voice regs + 66 write/readback pairs (Finding 7 mask)
-#     xg_render      full MIDI render harness (single/split, filter mode,
+#     xg_render      full MIDI render harness (split-only, filter mode,
 #                    FIFO cap for the tiny-queue stress)
 #
 # Build:  make           (all binaries into build/)
 #         make unit      (unit tier only)
 #         make engine    (engine tier only)
-# Run:    make check     (build + run the unit tier + reg_scan)
-#         make gates     (render gates: E1M1 + MegaMan 2 single vs split;
-#                         needs the MIDI events files -- see README.md)
+# Run:    make check     (build + run the unit tier + reg_scan +
+#                         the render regression test below)
+#         make render-check  (just the render regression test;
+#                         ~20 s, needs MU50 ROMs at $HOME/roms/yamaha)
 #         make stress    (tiny-queue E1M1 stress; needs the events files)
 #
 # The stub/ dir holds the Circle-API shims the engine tier needs
@@ -56,7 +69,7 @@ UNIT_BINS := $(BUILD)/smoke $(BUILD)/meg_state $(BUILD)/swp00_0277 \
              $(BUILD)/keyon_test $(BUILD)/render_guards $(BUILD)/pr17110
 ENGINE_BINS := $(BUILD)/reg_scan $(BUILD)/xg_render $(BUILD)/meg_offsets
 
-.PHONY: all unit engine check clean gates stress
+.PHONY: all unit engine check clean stress render-check
 
 all: unit engine
 
@@ -102,20 +115,24 @@ check: unit engine
 	./$(BUILD)/render_guards
 	./$(BUILD)/pr17110
 	./$(BUILD)/reg_scan
+	$(MAKE) render-check
+
+# Render regression test: Musithm fixtures through xg_render, levels
+# vs goldens (ch5-drone gate + full-mix bands + ch8/ch3 ratio).
+# No MAME dependency; needs the MU50 ROMs like reg_scan. ~20 s.
+render-check: $(BUILD)/xg_render
+	python3 mu50_render_regress.py
 
 clean:
 	rm -rf $(BUILD)
 
-# Render gates / stress: need MIDI events files (not in the repo --
-# generate them with midi_to_events.py, see README.md). These targets
-# just print the commands; run them once the events files exist.
-gates:
-	@echo 'See README.md "Render gates". Example:'
-	@echo '  ./build/xg_render e1m1_events.txt e1m1_single.pcm 100 1 10 0'
-	@echo '  ./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10 1'
-	@echo '  python3 compare_raw.py e1m1_single.pcm e1m1_split.pcm'
-
+# Stress: needs MIDI events files (not in the repo -- generate them
+# with midi_to_events.py, see README.md). This target just prints the
+# commands; run them once the events files exist. (The old
+# single-vs-split bit-identical gate is gone: single-core was removed
+# Dec 24, 2026, after the split render was proven bit-identical.)
 stress:
 	@echo 'See README.md "Tiny-queue stress". Example:'
-	@echo '  ./build/xg_render e1m1_events.txt e1m1_tiny.pcm 100 1 10 1 15'
-	@echo '  python3 compare_raw.py e1m1_single.pcm e1m1_tiny.pcm'
+	@echo '  ./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10'
+	@echo '  ./build/xg_render e1m1_events.txt e1m1_tiny.pcm 100 1 10 15'
+	@echo '  python3 compare_raw.py e1m1_split.pcm e1m1_tiny.pcm'

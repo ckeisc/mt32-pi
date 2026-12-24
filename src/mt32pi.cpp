@@ -504,11 +504,9 @@ bool CMT32Pi::InitMU50Synth()
 	}
 
 	// M4: MU50 always runs split on Pi (H8 on core 2, SWP on core
-	// 3 via PCMTask). Set before any Render; PCMTaskIteration
-	// early-returns until this is set, so core 3 starting first
-	// is harmless. m_bSwpActive defaults true, so a boot-default
-	// MU50 needs no SplitActivate; switch-to-MU50 unparks.
-	m_pMU50Synth->SetSplitMode(true);
+	// 3 via PCMTask); there is no single-core mode. m_bSwpActive
+	// defaults true, so a boot-default MU50 needs no
+	// SplitActivate; switch-to-MU50 unparks.
 	m_pMU50Synth->SetFilter0277(bFilter0277);
 
 	m_pMU50Synth->SetUserInterface(&m_UserInterface);

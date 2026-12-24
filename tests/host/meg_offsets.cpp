@@ -1,6 +1,7 @@
 // meg_offsets -- dump the firmware-programmed MEG delay-offset table
 // (registers 0x180-0x1ff) after rendering the start of a MIDI file
-// through the real MU50 engine on the host (single-core mode).
+// through the real MU50 engine on the host (split mode, with the SWP
+// worker thread running, like xg_render).
 //
 // The reverb final stage feeds back through delay taps indexed by
 // offsets_[tap/3] (see Delay::get/put in swp00_meg.cpp): a put at
@@ -108,6 +109,16 @@ int main(int argc, char **argv) {
   }
   synth.SetFilter0277(true);
 
+  // SWP worker thread (split mode is the only mode; without it
+  // AdvanceH8 wedges once the 16-slot publish queue fills).
+  std::atomic<bool> stop{false};
+  std::thread worker([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      synth.PCMTaskIteration();
+      std::this_thread::yield();
+    }
+  });
+
   const unsigned kTotalFrames = boot_frames + (unsigned)(seconds * 48000.0);
   const unsigned kBlock = 512;
   unsigned done = 0, fed = 0;
@@ -127,10 +138,17 @@ int main(int argc, char **argv) {
   }
   std::fprintf(stderr, "rendered %u frames, fed %zu events\n", done, fed);
 
+  synth.ParkSwp();
+  stop.store(true, std::memory_order_release);
+  if (worker.joinable()) worker.join();
+
   // Dump the offset table: registers 0x180-0x1ff are 64 u16 entries.
   // Byte order (see MegState::write_offset/read_offset): the EVEN
   // register holds the HIGH byte, the odd register the LOW byte.
-  // Single-core OnH8SwpRead drains the FIFO, then reads the live core.
+  // Split-mode OnH8SwpRead answers non-0x01 reads from the
+  // pending-scan/shadow path (never the live core); the offset
+  // registers are written by the firmware through OnH8SwpWrite,
+  // so the shadow holds the programmed table.
   std::uint16_t off[64] = {};
   for (int i = 0; i < 64; ++i) {
     const unsigned hi = synth.OnH8SwpRead(static_cast<std::uint16_t>(0x180 + 2 * i));

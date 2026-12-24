@@ -29,7 +29,17 @@ def main():
     pos = 14
     # raw events: (tick, kind, payload)
     raw = []
-    tempo_changes = [(0, 500000)]  # (tick, usec per quarter)
+    tempo_changes = []  # (tick, usec per quarter), from the file only.
+    # NOTE (fixed 2026-12-24): this used to start as [(0, 500000)], a
+    # default that SHADOWED a file tempo at tick 0: sorted() put the
+    # file's (0, 342857) before (0, 500000) and tick_to_sec picked the
+    # last segment with tick <= t, i.e. the 500000 default. Any MIDI
+    # whose tempo is not 120 BPM was stretched (Zelda 3 Boss Theme,
+    # 175 BPM: 53.49 s of song timed as 78.0 s, so a lib render kept
+    # playing "music" through what should have been the tail). The
+    # default is now added below, only if the file has no tempo at
+    # tick 0. Musithm/E1M1/MegaMan fixtures are 120 BPM, so their
+    # existing events files are unaffected.
     for t in range(ntrk):
         assert data[pos:pos+4] == b'MTrk', (t, data[pos:pos+4])
         tlen = struct.unpack('>I', data[pos+4:pos+8])[0]
@@ -79,6 +89,11 @@ def main():
 
     # tempo map -> tick to seconds
     tempo_changes = sorted(set(tempo_changes))
+    # Default 120 BPM only if the file states no tempo at tick 0;
+    # otherwise the file's tick-0 tempo governs from the start (see
+    # the NOTE above -- a (0, 500000) default here used to shadow it).
+    if not tempo_changes or tempo_changes[0][0] > 0:
+        tempo_changes.insert(0, (0, 500000))
     # build segments: list of (tick_start, usec_per_quarter, sec_at_tick_start)
     segs = []
     sec = 0.0

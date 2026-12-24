@@ -21,8 +21,8 @@
 // test replaces it: same case count, same seed discipline (fixed
 // seed, reproducible), mapping check + goldens instead of the lost
 // transcription comparison. The claim it supports is "KeyOnStatus
-// matches the core's own keyon()/status() over 4000 random register
-// combinations, 0 mismatches", plus the 7 golden cases below.
+// matches the core's own keyon()/settle/status() over 4000 random
+// register combinations, 0 mismatches", plus the 8 golden cases below.
 #include "libmu50/keyon_status.hpp"
 #include "swp00_0277.hpp"
 
@@ -63,6 +63,10 @@ void ReferenceStatus(const KeyOnRegs& r, std::uint8_t out[5]) {
     core.set_glo_level(0, r.glo);
     core.set_pan(0, r.pan);
     core.keyon(0);
+    // Mirror KeyOnStatus exactly, including the 512-sample envelope
+    // settle (ch5 release bug): the reference drives the scratch
+    // core the same way so a mapping mistake still shows up.
+    core.step_envelope(0, 512);
     out[0] = core.filter_status(0);
     out[1] = core.envelope_status(0);
     out[2] = core.mixer_status_glo(0);
@@ -98,22 +102,44 @@ int main() {
         CheckGolden("reset-like", kReset, want);
     }
     {
-        // Normal attack: attack_speed 0x80, attack_level 0x40 ->
-        // level 0x400 ATTACK -> (0<<6)|(0x400>>6)=0x10; glo 0x40 ->
-        // 0xc0|0x10=0xd0; pan 0x80 (center) -> panl 0xc8, panr 0xc0.
+        // Normal attack: attack_speed 0x80, attack_level 0x40 -> level
+        // 0x400 ATTACK; the 512-sample settle removes ~4 levels (slow
+        // attack: step ~1/64 samples) -> 0x3fc -> (0<<6)|(0x3fc>>6)=0x0f;
+        // glo 0x40 -> 0xc0|0x10=0xd0; pan 0x80 (center) -> panl 0xc8,
+        // panr 0xc0.
         KeyOnRegs r = kReset;
         r.attack_speed = 0x80; r.attack_level = 0x40;
         r.glo = 0x40; r.pan = 0x80;
-        const std::uint8_t want[5] = {0xc0, 0x10, 0xd0, 0xc8, 0xc0};
+        const std::uint8_t want[5] = {0xc0, 0x0f, 0xd0, 0xc8, 0xc0};
         CheckGolden("normal-attack", r, want);
     }
     {
-        // Immediate release: decay_speed bit 7 -> level 0 DECAY(2)
-        // -> (2<<6)|0 = 0x80.
+        // Immediate release: decay_speed bit 7 -> level 0 DECAY(2);
+        // the 512-sample settle runs the decay to its limit 0, so the
+        // mode becomes DECAY_DONE(3) -> (3<<6)|0 = 0xc0.
         KeyOnRegs r = kReset;
         r.decay_speed = 0x80;
-        const std::uint8_t want[5] = {0xc0, 0x80, 0xff, 0xff, 0xff};
+        const std::uint8_t want[5] = {0xc0, 0xc0, 0xff, 0xff, 0xff};
         CheckGolden("immediate-release", r, want);
+    }
+    {
+        // Ch5 release bug (Dec 2026): the Musithm ch5 voice,
+        // attack_speed 0x9e, attack_level 0xff, decay 0x7e/0x00.
+        // Immediate post-key-on status would be 0x3f (ATTACK at max
+        // attenuation = "already silent"), which made the firmware
+        // drop the voice without releasing it, so it droned forever.
+        // After the 512-sample settle the attack has fallen to level
+        // 1725 -> (0<<6)|(1725>>6) = 0x1a, in the range the firmware
+        // treats as sounding (the kept ch5 voices read 0x18-0x1f),
+        // so the voice stays in the firmware's active table and gets
+        // its decay-2 / release writes. (The attack's slow tail means
+        // 512 samples do not complete it -- that is fine; only the
+        // "silent" misread has to go.)
+        KeyOnRegs r = kReset;
+        r.attack_speed = 0x9e; r.attack_level = 0xff;
+        r.decay_speed = 0x7e; // decay_level defaults to 0x00
+        const std::uint8_t want[5] = {0xc0, 0x1a, 0xff, 0xff, 0xff};
+        CheckGolden("ch5-release", r, want);
     }
     {
         // 0277 sweep: speed bit 7 + filter_0277 -> k straight to
@@ -191,6 +217,6 @@ int main() {
         std::fprintf(stderr, "keyon_test: FAIL (%d failures)\n", g_failures);
         return 1;
     }
-    std::fprintf(stderr, "keyon_test: PASS (7 goldens, 4000 random, 0 mismatches)\n");
+    std::fprintf(stderr, "keyon_test: PASS (8 goldens, 4000 random, 0 mismatches)\n");
     return 0;
 }

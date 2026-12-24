@@ -57,6 +57,17 @@ struct KeyOnRegs {
 // scratch Swp0277Core seeded with these registers. No render state is
 // consulted: keyon() sets every status-relevant field from the
 // registers alone, except the filter sweep flag (see above).
+// The envelope byte is settled forward 512 samples (~one render
+// block) after keyon(): the firmware polls the envelope a few ms
+// after key-on, and on hardware the attack has run by then, but the
+// overlay can be consulted while the key-on is still queued, when
+// the immediate post-key-on level (attack_level << 4, 0x3f for
+// attack_level 0xff) reads as "already silent" and the firmware
+// drops the voice without ever releasing it (ch5 release bug,
+// Dec 2026). 512 samples is the longest the overlay lives, so a
+// fast attack reports as sounding and a slow attack is fairly
+// reported mid-ramp; the filter/mixer bytes are the immediate
+// post-key-on values.
 void KeyOnStatus(const KeyOnRegs& r, std::uint8_t out[5]) noexcept;
 
 // Envelope status with the mode forced to DECAY, level bits kept:

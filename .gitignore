@@ -51,3 +51,7 @@ sdcard/*
 
 # Python
 __pycache__/
+
+# MU50 render-regression fixtures (tests/host/fixtures/): generated
+# locally from copyrighted source MIDIs; must never be committed.
+tests/host/fixtures/
