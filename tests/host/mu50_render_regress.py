@@ -2,8 +2,8 @@
 """Render-level regression test for the MU50 engine (no MAME needed).
 
 Renders the Musithm fixtures through the libmu50 host harness
-(xg_render, single-core, filter0277=1, 10 s boot) and checks the
-levels against goldens
+(xg_render, split/dual-core -- the only mode since Dec 24, 2026,
+filter0277=1, 10 s boot) and checks the levels against goldens
 recorded 2026-12-24 on the fixed tree
 (branch feature/mu50-ch5-release).
 
@@ -164,10 +164,19 @@ def main():
         for key, events, seconds in RENDERS:
             out = os.path.join(workdir, f"{key}.pcm")
             cmd = [args.xg_render, os.path.join(FIX, events), out,
-                   str(seconds), "1", "10", "0"]
+                   str(seconds), "1", "10"]
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:
                 print(f"ERROR: xg_render failed for {key}: {r.stderr.strip()}")
+                return 2
+            # Split-mode assertion: the harness records mode=split
+            # in its stderr; a render that was not split-mode must
+            # fail loudly here, not silently pass against goldens
+            # measured in split mode.
+            if "mode=split" not in r.stderr:
+                print(f"ERROR: xg_render for {key} did not report "
+                      f"mode=split (stderr: {r.stderr.strip()[-200:]}) -- "
+                      f"refusing to check split-mode goldens")
                 return 2
             # xg_render writes exactly (boot + seconds) * 48000 stereo
             # s16 frames; a short file means the render died or the

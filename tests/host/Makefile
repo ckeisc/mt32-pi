@@ -27,15 +27,16 @@
 #   $HOME/roms/yamaha, found via the engstub fatfs mapping):
 #     reg_scan       split-mode register readback scan: 896 never-written
 #                    voice regs + 66 write/readback pairs (Finding 7 mask)
-#     xg_render      full MIDI render harness (single/split, filter mode,
+#     xg_render      full MIDI render harness (split-only, filter mode,
 #                    FIFO cap for the tiny-queue stress)
 #
 # Build:  make           (all binaries into build/)
 #         make unit      (unit tier only)
 #         make engine    (engine tier only)
-# Run:    make check     (build + run the unit tier + reg_scan)
-#         make gates     (render gates: E1M1 + MegaMan 2 single vs split;
-#                         needs the MIDI events files -- see README.md)
+# Run:    make check     (build + run the unit tier + reg_scan +
+#                         the render regression test below)
+#         make render-check  (just the render regression test;
+#                         ~20 s, needs MU50 ROMs at $HOME/roms/yamaha)
 #         make stress    (tiny-queue E1M1 stress; needs the events files)
 #
 # The stub/ dir holds the Circle-API shims the engine tier needs
@@ -68,7 +69,7 @@ UNIT_BINS := $(BUILD)/smoke $(BUILD)/meg_state $(BUILD)/swp00_0277 \
              $(BUILD)/keyon_test $(BUILD)/render_guards $(BUILD)/pr17110
 ENGINE_BINS := $(BUILD)/reg_scan $(BUILD)/xg_render $(BUILD)/meg_offsets
 
-.PHONY: all unit engine check clean gates stress
+.PHONY: all unit engine check clean stress render-check
 
 all: unit engine
 
@@ -125,16 +126,13 @@ render-check: $(BUILD)/xg_render
 clean:
 	rm -rf $(BUILD)
 
-# Render gates / stress: need MIDI events files (not in the repo --
-# generate them with midi_to_events.py, see README.md). These targets
-# just print the commands; run them once the events files exist.
-gates:
-	@echo 'See README.md "Render gates". Example:'
-	@echo '  ./build/xg_render e1m1_events.txt e1m1_single.pcm 100 1 10 0'
-	@echo '  ./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10 1'
-	@echo '  python3 compare_raw.py e1m1_single.pcm e1m1_split.pcm'
-
+# Stress: needs MIDI events files (not in the repo -- generate them
+# with midi_to_events.py, see README.md). This target just prints the
+# commands; run them once the events files exist. (The old
+# single-vs-split bit-identical gate is gone: single-core was removed
+# Dec 24, 2026, after the split render was proven bit-identical.)
 stress:
 	@echo 'See README.md "Tiny-queue stress". Example:'
-	@echo '  ./build/xg_render e1m1_events.txt e1m1_tiny.pcm 100 1 10 1 15'
-	@echo '  python3 compare_raw.py e1m1_single.pcm e1m1_tiny.pcm'
+	@echo '  ./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10'
+	@echo '  ./build/xg_render e1m1_events.txt e1m1_tiny.pcm 100 1 10 15'
+	@echo '  python3 compare_raw.py e1m1_split.pcm e1m1_tiny.pcm'

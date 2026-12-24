@@ -21,9 +21,9 @@ Circle build, no cross toolchain.
 - `reg_scan.cpp` -- split-mode register readback scan (Finding 7,
   the 0x2e/0x2f written-mask): 896 never-written voice regs + 66
   write/readback pairs, through the real `CMU50Synth` wrapper.
-- `xg_render.cpp` -- full MIDI render harness (single/split,
-  filter mode, FIFO cap). Used for the bit-identical gates and the
-  tiny-queue stress.
+- `xg_render.cpp` -- full MIDI render harness (split-only,
+  filter mode, FIFO cap). Used for the tiny-queue stress and the
+  render regression test.
 - `meg_offsets.cpp` -- dump the firmware-programmed MEG
   delay-offset table (registers 0x180-0x1ff) after rendering the
   start of a MIDI file. Used to check a proposed reverb-tap fix
@@ -58,44 +58,47 @@ firmware `xr174c0.ic7` at `$HOME/roms/yamaha`, found via the
 engstub fatfs mapping `SD:/roms/yamaha`). The unit tier needs no
 ROMs.
 
-## Render gates (bit-identical split vs single-core)
+## Split-only rendering (dual-core only, since Dec 24, 2026)
 
-The gates compare single-core and split renders of the same MIDI
-through `xg_render`, with `compare_raw.py`. Events files are NOT
-in the repo (they are derived from game MIDIs); generate them with
-`midi_to_events.py`:
+MU50 has exactly one mode now: split (H8 on the audio thread,
+SWP on the worker thread -- the Pi layout, and the only layout
+the host harness runs). The single-core path was removed Dec 24,
+2026: the Pi always ran split, and the split render was proven
+bit-identical to single-core that day (same peak/RMS on the
+Musithm ch5 fixture, gaps -90.3 dB in both), so there is nothing
+left to compare a split render against. `xg_render` records
+`mode=split` in its stderr; both render scripts assert on it, so
+a future single-core reintroduction fails loudly instead of
+silently passing against split-mode goldens.
+
+Arguments: `<events> <out.pcm> <seconds> <filter0277 0|1>
+[bootsec=10] [cap 0]`. `seconds` is song time after the boot
+lead-in; `filter0277=1` is the default Route A hybrid. Events
+files are NOT in the repo (they are derived from game MIDIs);
+generate them with `midi_to_events.py`:
 
 ```
 python3 midi_to_events.py <M_E1M1.mid> e1m1_events.txt --seconds 200
-python3 midi_to_events.py <MegaMan2-DrWily-Stage1.mid> megaman2_events.txt --seconds 200
-./build/xg_render e1m1_events.txt e1m1_single.pcm 100 1 10 0
-./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10 1
-python3 compare_raw.py e1m1_single.pcm e1m1_split.pcm   # must be bit-identical
-./build/xg_render megaman2_events.txt mm2_single.pcm 100 1 10 0
-./build/xg_render megaman2_events.txt mm2_split.pcm 100 1 10 1
-python3 compare_raw.py mm2_single.pcm mm2_split.pcm     # must be bit-identical
+./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10
 ```
-
-Arguments: `<events> <out.pcm> <seconds> <filter0277 0|1>
-[bootsec=10] [split 0|1] [cap 0]`. `seconds` is song time after
-the boot lead-in; `filter0277=1` is the default Route A hybrid.
-Gate durations used for PR #15 round 2: 10 s boot + 100 s song.
 
 ## Tiny-queue stress
 
-Split mode with a 15-entry W-event FIFO cap (the `tiny` config
-from the dual-core harnesses), same E1M1 render as above:
+A 15-entry W-event FIFO cap (the `tiny` config from the
+dual-core harnesses), same E1M1 render as above:
 
 ```
-./build/xg_render e1m1_events.txt e1m1_tiny.pcm 100 1 10 1 15
-python3 compare_raw.py e1m1_single.pcm e1m1_tiny.pcm   # RMS diff + waits in DONE line
+./build/xg_render e1m1_events.txt e1m1_split.pcm 100 1 10
+./build/xg_render e1m1_events.txt e1m1_tiny.pcm 100 1 10 15
+python3 compare_raw.py e1m1_split.pcm e1m1_tiny.pcm   # RMS diff + waits in DONE line
 ```
 
 The stress is a diagnostic, not a bit-identical gate: with a
 15-entry cap the producer waits on nearly every push and writes
-land at coarser timing, so split diverges from single-core. The
-number to watch is the RMS diff (and `waits=` in the DONE line);
-see the PR #15 round-2 response for the baselines.
+land at coarser timing, so the tiny-cap render diverges from the
+full-cap split render. The number to watch is the RMS diff (and
+`waits=` in the DONE line); see the PR #15 round-2 response for
+the baselines.
 
 ## MU50 vs MAME regression coverage
 
@@ -114,8 +117,8 @@ in the scripts, never audio files.
   level by `pr17110.cpp` (5 cases) and at render level by the
   Zelda tail check below.
 - **ch5 KeyOnStatus 0x3F drone** (Dec 23-24): the H8 runs ahead
-  of the SWP core (in single-core mode, a whole render block
-  ahead), so it polls a voice's envelope byte shortly after
+  of the SWP core (up to two render blocks in the split
+  pipeline), so it polls a voice's envelope byte shortly after
   key-on, while the key-on is still queued; the key-on overlay
   reported the immediate post-key-on level `0x3F` (max
   attenuation), which the firmware reads as "already silent", so
@@ -149,7 +152,7 @@ make render-check        # ~20 s; also runs as the last step of `make check`
 python3 mu50_render_regress.py [--keep-workdir]
 ```
 
-Renders 4 short fixtures through `xg_render` (single-core,
+Renders 4 short fixtures through `xg_render` (split/dual-core,
 filter0277=1, 10 s boot) and checks 14 levels (stdlib only, no
 numpy). The discriminating check is the solo-ch5 gap: song
 30-65 s must be at/below -80 dB (post-fix -90.3 dB, the DC floor;

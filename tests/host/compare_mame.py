@@ -153,8 +153,16 @@ def run(cmd, what):
 
 
 def render_lib(xg_render, events, seconds, out):
-    r = run([xg_render, events, out, str(seconds), "1", "10", "0"],
+    r = run([xg_render, events, out, str(seconds), "1", "10"],
             f"xg_render {os.path.basename(events)}")
+    # Split-mode assertion (see mu50_render_regress.py): the
+    # harness records mode=split in its stderr; a render that was
+    # not split-mode must fail loudly, not silently compare
+    # against split-mode expectations.
+    if "mode=split" not in r.stderr:
+        print(f"ERROR: xg_render {os.path.basename(events)} did not "
+              f"report mode=split -- refusing to compare", file=sys.stderr)
+        sys.exit(2)
     # xg_render writes exactly (boot + seconds) * 48000 stereo s16
     # frames. A short file means the render died or the disk filled
     # (seen Dec 24: a full /tmp tmpfs truncated MAME output while

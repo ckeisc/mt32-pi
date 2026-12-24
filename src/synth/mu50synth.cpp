@@ -220,7 +220,6 @@ CMU50Synth::CMU50Synth(unsigned nSampleRate, float nGain, TMU50Resampler Resampl
 	  m_nNextPublishSeq(0),
 	  m_nLastPublishedSeq(0),
 	  m_bLastPublishOk(false),
-	  m_bSplitMode(false),
 	  m_bSwpActive(true),
 	  m_bSwpParkAck(false),
 	  m_bAudioBusy(false),
@@ -241,7 +240,7 @@ CMU50Synth::CMU50Synth(unsigned nSampleRate, float nGain, TMU50Resampler Resampl
 	// glo/pan to 0x00, while the MixerBlock's own m_glo/m_pan
 	// reset to 0xff, which is the value the overlay must use
 	// (a live core reports status 0xff for a never-written
-	// glo/pan). The split-mode read path therefore returns 0x00
+	// glo/pan). The read path therefore returns 0x00
 	// for a never-written 0x2e/0x2f via the written-mask
 	// (Finding 7) instead of the shadow's 0xff. Address decoding
 	// mirrors Synth::write_register's rchan window:
@@ -508,12 +507,12 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 	// last-written value (split-mode read fallback). Firmware writes
 	// that the register core rejects are ignored at drain time
 	// (should not happen once the wave ROM is loaded).
-	// Single-core: a full FIFO drains synchronously (M1 behavior);
-	// the drain count is the M2 wq_full_waits counter's M1 form and
-	// must stay 0 at E1M1 load (M0 worst block burst 602 < 4095
-	// usable). Split: a full FIFO makes the H8 thread WAIT
-	// (backpressure, counted once per episode) -- W events are
-	// synthesis events, never dropped (unlike Nuked's latch stores).
+	// A full FIFO makes the H8 thread WAIT (backpressure,
+	// counted once per episode) -- W events are synthesis
+	// events, never dropped (unlike Nuked's latch stores).
+	// The wait count is the wq_full_waits counter and must
+	// stay 0 at E1M1 load (worst block burst 602 < 4095
+	// usable).
 	if (m_pSynth)
 	{
 		const TWEvent Event{ nCycle, nAddr, nData };
@@ -526,32 +525,20 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 			nOldShadow = m_SwpShadow[nAddr];
 			m_SwpShadow[nAddr] = nData;
 		}
-		// Single-core only: apply the state-address write (reg
-		// 0x01) to the core immediately, as well as queueing it.
-		// The firmware writes the state address and then reads
-		// 0x01 to get that voice's status, so a 0x01 read must
-		// observe it -- but draining the whole FIFO on a read
-		// (see OnH8SwpRead) applies every pending voice write
-		// early and collapses damp/key-on timing to frame 0. The
-		// state address has no audio effect, so applying it
-		// eagerly is free; the segment loop re-applies the same
-		// value later (no read can observe the transient, reads
-		// only happen during AdvanceH8). Split mode must NOT do
-		// this: the core is SWP-thread-owned there.
-		if (!m_bSplitMode && nAddr == 0x01)
-			m_pSynth->write_register(nAddr, nData);
+		// The state-address write (reg 0x01) is NOT applied
+		// here: the core is SWP-thread-owned, and the read
+		// observes the address via the shadow (see
+		// OnH8SwpRead). The segment loop applies the write
+		// itself at its frame offset.
 		// Finding 3: track key-ons / releases for the 0x01
-		// overlay (audio thread only, BOTH modes). The overlay
-		// gives a 0x01 read the post-key-on voice state while
-		// the key-on write is still queued for the segment
-		// loop: split mode compares the write sequence against
-		// the snapshot sequence, single-core mode checks
-		// whether the key-on write is still in the FIFO (see
-		// OnH8SwpRead). nWriteSeq is the publish sequence of
-		// the block this write will drain into: the block
-		// published at the end of the AdvanceH8 running now
-		// (split mode only; single-core never publishes, so
-		// the sequence is unused there).
+		// overlay (audio thread only). The overlay gives a
+		// 0x01 read the post-key-on voice state while the
+		// key-on write is still queued for the segment loop:
+		// the read compares the write sequence against the
+		// snapshot sequence (see OnH8SwpRead). nWriteSeq is
+		// the publish sequence of the block this write will
+		// drain into: the block published at the end of the
+		// AdvanceH8 running now.
 		{
 			const u64 nWriteSeq = m_nNextPublishSeq + 1;
 			if (nAddr >= 0x08 && nAddr <= 0x0b)
@@ -704,39 +691,27 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 				}
 			}
 		}
-		if (m_bSplitMode)
+		// Cap-gated backpressure (cap <= 4095 usable; the
+		// TryPush full check below is the backstop). Single
+		// producer: pending cannot grow between the wait exit
+		// and the push, so the push must succeed.
+		if (m_WEventFifo.PendingForProducer() >= m_nWEventFifoCap)
 		{
-			// Cap-gated backpressure (cap <= 4095 usable; the
-			// TryPush full check below is the backstop). Single
-			// producer: pending cannot grow between the wait exit
-			// and the push, so the push must succeed.
-			if (m_WEventFifo.PendingForProducer() >= m_nWEventFifoCap)
+			__atomic_add_fetch(&m_nWqFullWaits, 1, __ATOMIC_RELAXED);
+			while (m_WEventFifo.PendingForProducer() >= m_nWEventFifoCap)
 			{
-				__atomic_add_fetch(&m_nWqFullWaits, 1, __ATOMIC_RELAXED);
-				while (m_WEventFifo.PendingForProducer() >= m_nWEventFifoCap)
-				{
-					// Wake the SWP core: it may be asleep in
-					// wfe (PCMTask sleeps after 64 idle spins)
-					// with no block published, so no publish
-					// sev is coming -- without this the wait
-					// could outlast the consumer's sleep. On
-					// the host this is a no-op (see
-					// WakeSwpCore).
-					WakeSwpCore();
-					mu50spsc::CpuRelax();
-				}
-			}
-			m_WEventFifo.TryPush(Event);
-		}
-		else
-		{
-			if (!m_WEventFifo.TryPush(Event))
-			{
-				DrainWEvents();
-				__atomic_add_fetch(&m_nWqFullWaits, 1, __ATOMIC_RELAXED);
-				m_WEventFifo.TryPush(Event); // must succeed: drained empty
+				// Wake the SWP core: it may be asleep in
+				// wfe (PCMTask sleeps after 64 idle spins)
+				// with no block published, so no publish
+				// sev is coming -- without this the wait
+				// could outlast the consumer's sleep. On
+				// the host this is a no-op (see
+				// WakeSwpCore).
+				WakeSwpCore();
+				mu50spsc::CpuRelax();
 			}
 		}
+		m_WEventFifo.TryPush(Event);
 		++m_nDiagSwpWrites;
 	}
 }
@@ -756,11 +731,10 @@ bool CMU50Synth::FifoSnapAhead(size_t nSnap)
 void CMU50Synth::DrainWEventsUpTo(size_t nSnap)
 {
 	// Applies pending events in firmware order up to the producer
-	// in-index snapshot nSnap. Single-core DrainWEvents() passes the
-	// current in-index (drain everything); the SWP thread passes the
+	// in-index snapshot nSnap. The SWP thread passes the
 	// published block's snapshot (drain exactly that block's writes).
-	// Never called concurrently: single-core mode drains on the
-	// audio thread, split mode on the SWP thread, modes exclusive.
+	// SWP-thread only (including the idle drain in
+	// PCMTaskIteration, same thread), never concurrent.
 	// Stale-snapshot guard (review round 2, issue 2): if the
 	// out-index already passed nSnap (the idle drain ran after this
 	// block was published), return immediately -- the old loop only
@@ -783,117 +757,22 @@ void CMU50Synth::DrainWEventsUpTo(size_t nSnap)
 	}
 }
 
-void CMU50Synth::DrainWEvents()
-{
-	// Caller must hold m_Lock (single-core, synchronous).
-	// Applies every pending event in firmware order. Runs before
-	// each block render and before each non-0x01 SWP read (0x01
-	// reads do not drain; see OnH8SwpRead).
-	DrainWEventsUpTo(m_WEventFifo.InIndex());
-}
-
 u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 {
-	// Single-core (M1): read live register state. Register 0x01
-	// (the state readback port, the firmware's only SWP read) is
-	// read WITHOUT draining: draining the whole FIFO here applies
-	// every pending voice write before the block renders, so a
-	// status poll shortly after a damp/key-on pair collapses both
-	// to frame 0 -- the zero-gap click Finding 2 fixed (measured
-	// on the synthetic feed: the E4 note-on landed 116 frames
-	// early in single-core vs split, exactly its key-on offset).
-	// The read still observes the state address: 0x01 writes are
-	// applied eagerly at push time (see OnH8SwpWrite), and the
-	// address has no audio effect. The voice state itself would
-	// lag by up to one block (the key-on is still queued) -- so
-	// the read is corrected with the key-on overlay, exactly as
-	// split mode does: if the voice's key-on write is still in
-	// the FIFO, the live value is pre-key-on and the overlay's
-	// post-key-on byte is returned instead. Without the overlay
-	// the firmware would read a just-keyed voice as DECAY_DONE
-	// (0xFF) and could steal it for the next note. A release
-	// write still queued likewise forces the envelope byte to
-	// DECAY. Reads of any other address keep the old drain-first
-	// behaviour (fresh values; the firmware never reads them in
-	// practice).
-	if (!m_bSplitMode)
-	{
-		if (nAddr != 0x01)
-		{
-			DrainWEvents();
-			u8 nValue = 0;
-			if (m_pSynth)
-				m_pSynth->read_register(nAddr, nValue);
-			return nValue;
-		}
-		u8 nValue = 0;
-		if (m_pSynth)
-			m_pSynth->read_register(nAddr, nValue);
-		// State address (control reg 1, kept current by the
-		// eager apply in OnH8SwpWrite): low 5 bits = voice,
-		// high bits = slot (0 filter, 1 sample counter,
-		// 2 envelope, 3 glo, 4 panl, 5 panr). The overlay
-		// covers every slot but the sample counter, with
-		// Status[] indexed [0] filter, [1] envelope,
-		// [2] glo, [3] panl, [4] panr.
-		const u8 nStateAddr = m_SwpShadow[1];
-		const unsigned nChan = nStateAddr & 0x1f;
-		const unsigned nSlot = nStateAddr >> 5;
-		if (nSlot == 0 || (nSlot >= 2 && nSlot <= 5))
-		{
-			const int nStatusIdx = (nSlot == 0) ? 0 : static_cast<int>(nSlot) - 1;
-			const TVoiceOverlay &Overlay = m_VoiceOverlay[nChan];
-			// Is this voice's key-on write still queued? The
-			// key-on is the write to 0x0b-(chan/8) with the
-			// voice's bit set; any such pending write means
-			// the newest key-on has not taken effect yet.
-			const u16 nKeyAddr = static_cast<u16>(0x0b - (nChan >> 3));
-			const u8 nKeyBit = static_cast<u8>(1u << (nChan & 7));
-			TWEvent UnusedEvent;
-			const bool bKeyPending = m_WEventFifo.FindNewest(
-				[&](const TWEvent &E) {
-					return E.nAddr == nKeyAddr && (E.nData & nKeyBit) != 0;
-				},
-				UnusedEvent);
-			if (bKeyPending)
-			{
-				if (nStatusIdx == 1 && Overlay.bReleased)
-					return libmu50::DecayEnvelopeStatus(Overlay.Status[1]);
-				return Overlay.Status[nStatusIdx];
-			}
-			if (nStatusIdx == 1 && Overlay.bReleased)
-			{
-				// Key-on applied, but a release write for
-				// this voice is still queued (it must have
-				// been issued after the key-on: FIFO order).
-				// The live envelope is pre-release; force
-				// DECAY, keeping the live level bits.
-				const u16 nRelAddr = static_cast<u16>(0x500 | (nChan << 1));
-				const bool bRelPending = m_WEventFifo.FindNewest(
-					[&](const TWEvent &E) {
-						return E.nAddr == nRelAddr && (E.nData & 0x80) != 0;
-					},
-					UnusedEvent);
-				if (bRelPending)
-					return libmu50::DecayEnvelopeStatus(nValue);
-			}
-		}
-		return nValue;
-	}
-	// Split: the SWP thread owns live register state, so the audio
+	// The SWP thread owns live register state, so the audio
 	// thread must never read it. Register 0x01 is the state readback
 	// port (not a stored value): compute state_r from the latest
 	// published per-block snapshot, using the shadowed state address
 	// (m_SwpShadow[1] == control_regs[1]). Seqlock read: retry if the
 	// SWP thread is mid-write or the snapshot changed under us; fall
 	// back to the echo (shadow) if no snapshot exists yet. For every
-	// other address the pending-scan newest-wins first (M0: reads are
+	// other address the pending-scan newest-wins first (reads are
 	// cold, single-address 0x001, always read-your-own-write); the
 	// audio-side shadow covers the case where the newest write was
 	// already drained (shadow == last written == live for
 	// side-effect-free control registers, and the firmware never reads
-	// any other address, M0). A failed read returns 0, matching the
-	// M2 harness stub behavior.
+	// any other address). A failed read returns 0, matching the
+	// harness stub behavior.
 	if (nAddr == 0x01)
 	{
 		// Finding 3: apply the key-on overlay to one state_r
@@ -1043,12 +922,11 @@ void CMU50Synth::OnH8Sci1RdrRead()
 
 void CMU50Synth::DrainMidiStage()
 {
-	// Audio thread only, called at each AdvanceH8 (split and
-	// non-split).
+	// Audio thread only, called at each AdvanceH8.
 	// Bytes staged by the MIDI thread land in SCI1 exactly as if
 	// the MIDI handler had queued them directly: cycles_ is
 	// unchanged since the last advance, so the line-driver edge
-	// times (cycles_+320) are identical to single-core timing.
+	// times (cycles_+320) are identical to direct-queue timing.
 	// Note tracking and the MIDI monitor move to the drain too, so
 	// all note state stays on the audio thread.
 	TMidiStage Stage;
@@ -1110,13 +988,12 @@ void CMU50Synth::DrainMidiStage()
 void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 {
 	// Staged MIDI lands before any stepping, even when halted or
-	// when this block is empty -- matching the old single-core
-	// behavior, where MIDI handlers queue regardless of halt state.
-	// Always drained (split and non-split): in non-split the MIDI
-	// handlers used to queue directly under m_Lock while
-	// midi_line_tick() read the same queue on the audio thread
-	// without the lock, a race that corrupted the queue during
-	// SysEx bursts. Staging removes the race and the lock.
+	// when this block is empty -- MIDI handlers stage regardless
+	// of halt state. Always drained: staging (not direct queueing
+	// under m_Lock) removes the race where midi_line_tick() read
+	// the SCI queue on the audio thread without the lock while the
+	// MIDI handlers queued under it, corrupting the queue during
+	// SysEx bursts.
 	DrainMidiStage();
 
 	if (!m_pH8 || nNativeFrames == 0)
@@ -1127,8 +1004,8 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	}
 
 	// Finding 2: record the block's cycle span so W events can be
-	// mapped to frame offsets (single-core: the members below;
-	// split: the published block). nCycles is the cycles actually
+	// mapped to frame offsets; the published block carries the
+	// same span (see TPublishedBlock). nCycles is the cycles actually
 	// advanced -- 0 when halted (run_until never runs) or when the
 	// advance was carry-only (nAdvance == 0).
 	const u64 nStartCycle = m_pH8->cycles();
@@ -1160,52 +1037,48 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	}
 	m_nLastAdvanceStartCycle = nStartCycle;
 	m_nLastAdvanceCycles     = m_pH8->cycles() - nStartCycle;
-	// Split mode: publish the block (RELEASE) even when halted --
-	// M1 still renders every block after a halt (decay/silence),
-	// so the SWP thread must still render it, or the audio thread
-	// would wait forever. The snapshot bound makes the SWP drain
-	// exact even when the audio core has run ahead: only writes
-	// pushed before this publish are applied to this block's
-	// render. A full block queue waits (counted); with 16 slots
-	// and the SWP core faster than the H8, it never fills in
-	// steady state.
-	if (m_bSplitMode)
+	// Publish the block (RELEASE) even when halted -- the SWP
+	// thread still renders every block after a halt
+	// (decay/silence), or the audio thread would wait forever.
+	// The snapshot bound makes the SWP drain exact even when the
+	// audio core has run ahead: only writes pushed before this
+	// publish are applied to this block's render. A full block
+	// queue waits (counted); with 16 slots and the SWP core
+	// faster than the H8, it never fills in steady state.
+	const u64 nSeq = ++m_nNextPublishSeq;
+	const TPublishedBlock Block{ m_WEventFifo.InIndex(), nNativeFrames, nSeq,
+	                             m_nLastAdvanceStartCycle, m_nLastAdvanceCycles };
+	m_bLastPublishOk = true;
+	if (!m_PublishedBlocks.TryPush(Block))
 	{
-		const u64 nSeq = ++m_nNextPublishSeq;
-		const TPublishedBlock Block{ m_WEventFifo.InIndex(), nNativeFrames, nSeq,
-		                             m_nLastAdvanceStartCycle, m_nLastAdvanceCycles };
-		m_bLastPublishOk = true;
-		if (!m_PublishedBlocks.TryPush(Block))
+		__atomic_add_fetch(&m_nBlockWaits, 1, __ATOMIC_RELAXED);
+		while (!m_PublishedBlocks.TryPush(Block))
 		{
-			__atomic_add_fetch(&m_nBlockWaits, 1, __ATOMIC_RELAXED);
-			while (!m_PublishedBlocks.TryPush(Block))
+			// M3: parked mid-publish (sustained parked
+			// rendering, e.g. the starve test): skip the
+			// publish rather than wedging. The block's W
+			// events stay queued (SWP drains them later, so
+			// SWP state stays correct); the pull sees
+			// bPublished=false and silence-fills without
+			// waiting. Never skip for any other reason: a
+			// skipped publish while SWP is live would lose
+			// the block's audio.
+			if (!__atomic_load_n(&m_bSwpActive, __ATOMIC_ACQUIRE))
 			{
-				// M3: parked mid-publish (sustained parked
-				// rendering, e.g. the starve test): skip the
-				// publish rather than wedging. The block's W
-				// events stay queued (SWP drains them later, so
-				// SWP state stays correct); the pull sees
-				// bPublished=false and silence-fills without
-				// waiting. Never skip for any other reason: a
-				// skipped publish while SWP is live would lose
-				// the block's audio.
-				if (!__atomic_load_n(&m_bSwpActive, __ATOMIC_ACQUIRE))
-				{
-					m_bLastPublishOk = false;
-					break;
-				}
-				mu50spsc::CpuRelax();
+				m_bLastPublishOk = false;
+				break;
 			}
+			mu50spsc::CpuRelax();
 		}
-		m_nLastPublishedSeq = nSeq;
-		// Wake core 3 if it is sleeping in wfe (it idles there
-		// instead of Yield, which belongs to core 0). Only when
-		// the block was actually published; a skipped publish
-		// (parked SWP) has no block to render.
-		if (m_bLastPublishOk)
-			WakeSwpCore();
-		__atomic_store_n(&m_nPublishedCycles, m_pH8->cycles(), __ATOMIC_RELEASE);
 	}
+	m_nLastPublishedSeq = nSeq;
+	// Wake core 3 if it is sleeping in wfe (it idles there
+	// instead of Yield, which belongs to core 0). Only when
+	// the block was actually published; a skipped publish
+	// (parked SWP) has no block to render.
+	if (m_bLastPublishOk)
+		WakeSwpCore();
+	__atomic_store_n(&m_nPublishedCycles, m_pH8->cycles(), __ATOMIC_RELEASE);
 }
 
 void CMU50Synth::QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2)
@@ -1257,9 +1130,8 @@ void CMU50Synth::HandleMIDIShortMessage(u32 nMessage)
 	// silences the synth for ~8 s on every stray 0xFF: DOSMID sends
 	// the illegal CC110=255 value raw, so every Descent 2 song
 	// opened with an ~8 s hole. Clear the held-note tracking to
-	// match the firmware's voices-off, then fall through: split mode
-	// stages the message for the audio thread, single-core queues
-	// the single byte to SCI1 RX.
+	// match the firmware's voices-off, then fall through: the
+	// message is staged for the audio thread (see below).
 	if (nStatus == 0xFF)
 	{
 		m_nHeldNotes = 0;
@@ -1269,10 +1141,9 @@ void CMU50Synth::HandleMIDIShortMessage(u32 nMessage)
 
 	// Always stage the message; the audio thread drains it at the
 	// next AdvanceH8 (note tracking + monitor update happen there).
-	// No m_Lock: the MIDI thread never touches H8 state. (Was
-	// split-only; non-split queued directly under m_Lock while the
-	// audio thread read the same queue without the lock -- a race
-	// that corrupted the queue during SysEx bursts.)
+	// No m_Lock: the MIDI thread never touches H8 state.
+	// (Direct queueing under m_Lock used to race the audio
+	// thread's unlocked queue read during SysEx bursts.)
 	const TMidiStage Stage{ 1, nStatus, nData1, nData2 };
 	if (!m_MidiStage.TryPush(Stage))
 		__atomic_add_fetch(&m_nStageDrops, 1, __ATOMIC_RELAXED);
@@ -1286,7 +1157,7 @@ void CMU50Synth::HandleMIDISysExMessage(const u8* pData, size_t nSize)
 	// The firmware expects the complete message including the leading
 	// 0xF0 and trailing 0xF7, and parses the stream itself.
 	// Always stage byte by byte; the audio thread drains them in
-	// order. No m_Lock. (Was split-only; see HandleMIDIShortMessage.)
+	// order. No m_Lock (see HandleMIDIShortMessage).
 	for (size_t i = 0; i < nSize; ++i)
 	{
 		const TMidiStage Stage{ 0, pData[i], 0, 0 };
@@ -1314,8 +1185,8 @@ void CMU50Synth::AllSoundOff()
 		// Always stage the control entry; the drain queues CC 120
 		// (All Sound Off) and CC 123 (All Notes Off) on every
 		// channel, clears note tracking, and resets the monitor,
-		// all on the audio thread. No m_Lock. (Was split-only;
-		// see HandleMIDIShortMessage.) The H8 and register core
+		// all on the audio thread. No m_Lock (see
+		// HandleMIDIShortMessage). The H8 and register core
 		// are NOT reset here: the firmware owns the voice state.
 		const TMidiStage Stage{ 2, 0, 0, 0 };
 		if (!m_MidiStage.TryPush(Stage))
@@ -1365,18 +1236,17 @@ void CMU50Synth::ResetVolumeRamp()
 	// Render ramps up to the target instead of starting at full
 	// volume mid-signal. Called by SwitchSynth before this synth
 	// becomes current, so the audio thread is not rendering it yet.
-	// (In split mode the audio thread does not hold m_Lock during
-	// Render, but the park in SplitDeactivate + the not-yet-current
-	// state make this safe; in non-split mode m_Lock is held by
-	// Render, and SwitchSynth runs outside it.)
+	// (The audio thread does not hold m_Lock during Render, but
+	// the park in SplitDeactivate + the not-yet-current state make
+	// this safe.)
 	m_fVolumeApplied = 0.0f;
 	m_fVolumeRampTarget = -1.0f;
 	m_nVolumeRampFrames = 0;
 }
 
-// Resample one pulled native block (see the header). Extracted
-// verbatim from M1's RenderResampled body; the M1 loop and the
-// split loop both call it, so the math cannot drift apart.
+// Resample one pulled native block (see the header). Shared by
+// the split render loop (RenderResampled + ResamplePendingFront),
+// so the math cannot drift apart.
 double CMU50Synth::ResamplePulledBlock(float* pOutBuffer, size_t nOutDone,
                                        size_t nBlockOut, double dBlockStart,
                                        size_t nNativeRender)
@@ -1682,43 +1552,35 @@ size_t CMU50Synth::RenderSegments(size_t nFrames, u64 nStartCycle, u64 nCycles,
 
 void CMU50Synth::RenderResampled(float* pOutBuffer, size_t nFrames)
 {
-	// Split mode: the lag-2 pipeline (no m_Lock; see
-	// RenderResampledSplit).
-	if (m_bSplitMode)
-	{
-		RenderResampledSplit(pOutBuffer, nFrames);
-		return;
-	}
-
-	// Single-core mode, caller must hold m_Lock. Cubic Catmull-Rom
-	// resampler (same 4-tap weights as Nuked's cubic): native
-	// 44.1 kHz frames are rendered block by block and interpolated
-	// to the output rate. Three native frames carry across blocks:
-	// the frame before the boundary (the cubic's prev tap) plus the
-	// pair straddling it.
+	// Audio thread, no m_Lock. Lag-2 pipeline: each iteration
+	// computes the next block from VIRTUAL resampler state
+	// (dCarry/bPrimedVirt -- the real carry member is only written
+	// back at the end, and the primed member only by
+	// ResamplePulledBlock in resample order), advances the H8 and
+	// publishes, then resamples the oldest pending block once two
+	// are pending. The SWP thread therefore renders block N while
+	// the audio thread advances block N+1: true overlap. At call
+	// return every block is resampled and the ring is drained.
+	__atomic_store_n(&m_bAudioBusy, true, __ATOMIC_RELEASE);
 	const double dRatio = m_dResampleRatio;
-
+	double dCarry = m_dResampleCarry;
+	bool bPrimedVirt = m_bResamplePrimed;
 	size_t nOutDone = 0;
+	m_nPendingCount = 0;
 	while (nOutDone < nFrames)
 	{
-		// Cap the block so the native frames it needs fit the scratch.
-		// Kaiser FIR needs 30 more native frames than the cubic (32
-		// lookahead taps vs the cubic's 2), so the margin is
-		// resampler-dependent; the cubic path is unchanged.
+		// Kaiser FIR needs 30 more native frames than the cubic
+		// (32 lookahead taps vs the cubic's 2); the margin is
+		// resampler-dependent so the cubic path is unchanged.
 		const size_t nMargin = (m_Resampler == TMU50Resampler::Kaiser) ? 33 : 3;
 		const size_t nMaxBlockOut = static_cast<size_t>((kNativeScratchFrames - nMargin) / dRatio);
 		const size_t nBlockOut = Utility::Min(nFrames - nOutDone,
 		                                      Utility::Max(static_cast<size_t>(1), nMaxBlockOut));
-
-		// Native frames to render: primed blocks render up to one
-		// past the new leftover pair (the cubic's next tap); the
-		// first block has no carried frames and renders three extra
-		// (pair + next tap). Kaiser adds 30 for the FIR lookahead.
 		double dBlockStart;
 		size_t nNativeRender;
-		if (m_bResamplePrimed)
+		if (bPrimedVirt)
 		{
-			dBlockStart   = m_dResampleCarry;
+			dBlockStart   = dCarry;
 			nNativeRender = static_cast<size_t>(dBlockStart + nBlockOut * dRatio) + 1 + (nMargin - 3);
 		}
 		else
@@ -1726,88 +1588,28 @@ void CMU50Synth::RenderResampled(float* pOutBuffer, size_t nFrames)
 			dBlockStart   = 0.0;
 			nNativeRender = static_cast<size_t>(nBlockOut * dRatio) + nMargin;
 		}
-
-		// Advance the firmware by the time this block represents, so
-		// its register writes land before the audio that reflects
-		// them. The firmware boots lazily over the first seconds of
-		// audio (no priming at Initialize, matching hardware power-on
-		// behavior); MIDI sent before its SCI init is dropped, as on
-		// hardware.
+		// Advance + publish (drains staging, steps H8, publishes).
 		AdvanceH8(nNativeRender);
-
-		// Finding 2: shared segment loop (see RenderSegments) --
-		// apply each write at its frame offset within this block
-		// (from the cycle span AdvanceH8 just recorded) instead
-		// of draining the whole block up front. Segments render
-		// into successive offsets of m_NativeScratch; the ring
-		// round-trip below still runs over the whole block.
-		// Writes stamped at/past the block end drain after the loop.
-		const u64 nBlockStartCycle = m_nLastAdvanceStartCycle;
-		const u64 nBlockCycles     = m_nLastAdvanceCycles;
-		const bool bDiag = CDiagLog::Get().IsEnabled();
-		const u64 nSwpStartUs = bDiag ? CTimer::Get()->GetClockTicks() : 0;
-		// The H8 is not running during this loop (single-core),
-		// so the live in-index is stable and bounds the block's
-		// writes.
-		const size_t nDoneNative = RenderSegments(
-			nNativeRender, nBlockStartCycle, nBlockCycles,
-			m_WEventFifo.InIndex(),
-			[this](size_t nSegDone, size_t nSegChunk) -> bool {
-				const libmu50::Status RenderStatus =
-					m_pSynth->render(&m_NativeScratch[nSegDone * 2], nSegChunk);
-				return static_cast<bool>(RenderStatus);
-			});
-		// Writes stamped at or past the block end.
-		DrainWEvents();
-		if (bDiag)
-		{
-			m_nDiagSwpUs += CTimer::Get()->GetClockTicks() - nSwpStartUs;
-		}
-		if (nDoneNative < nNativeRender)
-		{
-			// Should not happen after a successful Initialize();
-			// fail safe to silence for the rest of the call
-			memset(pOutBuffer + nOutDone * 2, 0, (nFrames - nOutDone) * 2 * sizeof(float));
-			return;
-		}
-
-		// M1: native sample ring round-trip, mirroring Nuked's
-		// per-frame Enqueue/Dequeue. The block is enqueued then
-		// dequeued back into the scratch buffer before any use,
-		// so the resampler below consumes ring output; any ring
-		// error changes PCM and fails the gate. Fill never exceeds
-		// one block (<= 1024 frames) against 16384 capacity.
-		for (size_t i = 0; i < nNativeRender; ++i)
-		{
-			const TNativeFrame Frame{ m_NativeScratch[i * 2], m_NativeScratch[i * 2 + 1] };
-			if (!m_NativeRing.Enqueue(Frame))
-				__atomic_add_fetch(&m_nRingDrops, 1, __ATOMIC_RELAXED);
-		}
-		for (size_t i = 0; i < nNativeRender; ++i)
-		{
-			TNativeFrame Frame;
-			if (m_NativeRing.Dequeue(Frame))
-			{
-				m_NativeScratch[i * 2]     = Frame.nLeft;
-				m_NativeScratch[i * 2 + 1] = Frame.nRight;
-			}
-			else
-			{
-				// Short pull in single-core mode: the block was
-				// just enqueued, so this cannot happen without a
-				// ring bug -- but if it ever does, it is an
-				// underrun (silence inserted at pull), not a ring
-				// drop (drops are enqueue-side only). Counted as
-				// such since M3; M1 mislabeled it a drop.
-				__atomic_add_fetch(&m_nUnderrunFrames, 1, __ATOMIC_RELAXED);
-				m_NativeScratch[i * 2]     = 0;
-				m_NativeScratch[i * 2 + 1] = 0;
-			}
-		}
-
-		m_dResampleCarry = ResamplePulledBlock(pOutBuffer, nOutDone, nBlockOut, dBlockStart, nNativeRender);
+		m_Pending[m_nPendingCount].nBlockOut     = nBlockOut;
+		m_Pending[m_nPendingCount].dBlockStart   = dBlockStart;
+		m_Pending[m_nPendingCount].nNativeRender = nNativeRender;
+		m_Pending[m_nPendingCount].nOutDone      = nOutDone;
+		m_Pending[m_nPendingCount].nSeq          = m_nLastPublishedSeq;
+		m_Pending[m_nPendingCount].bPublished   = m_bLastPublishOk;
+		++m_nPendingCount;
+		// Advance the virtual state analytically (identical formula
+		// to ResamplePulledBlock's carry update).
+		const double dEndPos = dBlockStart + static_cast<double>(nBlockOut) * dRatio;
+		dCarry = dEndPos - static_cast<double>(static_cast<size_t>(dEndPos));
+		bPrimedVirt = true;
 		nOutDone += nBlockOut;
+		if (m_nPendingCount == 2)
+			ResamplePendingFront(pOutBuffer);
 	}
+	while (m_nPendingCount > 0)
+		ResamplePendingFront(pOutBuffer);
+	m_dResampleCarry = dCarry;
+	__atomic_store_n(&m_bAudioBusy, false, __ATOMIC_RELEASE);
 }
 
 void CMU50Synth::ResamplePendingFront(float* pOutBuffer)
@@ -1893,78 +1695,6 @@ void CMU50Synth::ResamplePendingFront(float* pOutBuffer)
 	--m_nPendingCount;
 }
 
-void CMU50Synth::RenderResampledSplit(float* pOutBuffer, size_t nFrames)
-{
-	// Audio thread, no m_Lock. Lag-2 pipeline: each iteration
-	// computes the next block from VIRTUAL resampler state
-	// (dCarry/bPrimedVirt -- the real carry member is only written
-	// back at the end, and the primed member only by
-	// ResamplePulledBlock in resample order), advances the H8 and
-	// publishes, then resamples the oldest pending block once two
-	// are pending. The SWP thread therefore renders block N while
-	// the audio thread advances block N+1: true overlap, with block
-	// boundaries identical to single-core (same formulas, same
-	// order), so output is bit-identical. At call return every
-	// block is resampled and the ring is drained (same invariant
-	// as M1's FIFO-empty-at-Render-return).
-	__atomic_store_n(&m_bAudioBusy, true, __ATOMIC_RELEASE);
-	const double dRatio = m_dResampleRatio;
-	double dCarry = m_dResampleCarry;
-	bool bPrimedVirt = m_bResamplePrimed;
-	size_t nOutDone = 0;
-	m_nPendingCount = 0;
-	while (nOutDone < nFrames)
-	{
-		// Kaiser FIR needs 30 more native frames than the cubic
-		// (32 lookahead taps vs the cubic's 2); the margin is
-		// resampler-dependent so the cubic path is unchanged.
-		const size_t nMargin = (m_Resampler == TMU50Resampler::Kaiser) ? 33 : 3;
-		const size_t nMaxBlockOut = static_cast<size_t>((kNativeScratchFrames - nMargin) / dRatio);
-		const size_t nBlockOut = Utility::Min(nFrames - nOutDone,
-		                                      Utility::Max(static_cast<size_t>(1), nMaxBlockOut));
-		double dBlockStart;
-		size_t nNativeRender;
-		if (bPrimedVirt)
-		{
-			dBlockStart   = dCarry;
-			nNativeRender = static_cast<size_t>(dBlockStart + nBlockOut * dRatio) + 1 + (nMargin - 3);
-		}
-		else
-		{
-			dBlockStart   = 0.0;
-			nNativeRender = static_cast<size_t>(nBlockOut * dRatio) + nMargin;
-		}
-		// Advance + publish (drains staging, steps H8, publishes).
-		AdvanceH8(nNativeRender);
-		m_Pending[m_nPendingCount].nBlockOut     = nBlockOut;
-		m_Pending[m_nPendingCount].dBlockStart   = dBlockStart;
-		m_Pending[m_nPendingCount].nNativeRender = nNativeRender;
-		m_Pending[m_nPendingCount].nOutDone      = nOutDone;
-		m_Pending[m_nPendingCount].nSeq          = m_nLastPublishedSeq;
-		m_Pending[m_nPendingCount].bPublished   = m_bLastPublishOk;
-		++m_nPendingCount;
-		// Advance the virtual state analytically (identical formula
-		// to ResamplePulledBlock's carry update).
-		const double dEndPos = dBlockStart + static_cast<double>(nBlockOut) * dRatio;
-		dCarry = dEndPos - static_cast<double>(static_cast<size_t>(dEndPos));
-		bPrimedVirt = true;
-		nOutDone += nBlockOut;
-		if (m_nPendingCount == 2)
-			ResamplePendingFront(pOutBuffer);
-	}
-	while (m_nPendingCount > 0)
-		ResamplePendingFront(pOutBuffer);
-	m_dResampleCarry = dCarry;
-	__atomic_store_n(&m_bAudioBusy, false, __ATOMIC_RELEASE);
-}
-
-void CMU50Synth::SetSplitMode(bool bSplit)
-{
-	// Contract: call before the SWP thread starts; afterwards the
-	// flag is read-only (thread-creation happens-before covers it).
-	m_bSplitMode = bSplit;
-}
-
 void CMU50Synth::SetFilter0277(bool b0277)
 {
 	// Contract: call before the SWP thread starts; afterwards the
@@ -1982,7 +1712,7 @@ bool CMU50Synth::PCMTaskIteration()
 	// every iteration; gating is inside. If the call itself were
 	// gated on m_bSwpActive, the park ack below would never run
 	// and ParkSwp would deadlock (the Nuked wedge).
-	if (!m_bSplitMode || !m_pSynth)
+	if (!m_pSynth)
 		return false;
 	if (!__atomic_load_n(&m_bSwpActive, __ATOMIC_ACQUIRE))
 	{
@@ -2042,7 +1772,7 @@ bool CMU50Synth::PCMTaskIteration()
 	const size_t nDone = RenderSegments(
 		Block.nFrames, Block.nStartCycle, Block.nCycles, Block.nFifoSnap,
 		[this, &Block](size_t nSegDone, size_t nSegChunk) -> bool {
-			(void) nSegDone; // split mode renders into m_SwpScratch[0]
+			(void) nSegDone; // renders into m_SwpScratch[0]
 			const libmu50::Status RenderStatus =
 				m_pSynth->render(&m_SwpScratch[0], nSegChunk);
 			if (!RenderStatus)
@@ -2227,7 +1957,7 @@ void CMU50Synth::ResetResamplerState()
 
 void CMU50Synth::SplitActivate()
 {
-	if (!m_bSplitMode || !m_pSynth)
+	if (!m_pSynth)
 		return;
 	// Review fix (round 4): do NOT reset the resampler state
 	// here. SplitActivate runs on core 0 after m_pCurrentSynth
@@ -2242,7 +1972,7 @@ void CMU50Synth::SplitActivate()
 
 void CMU50Synth::SplitDeactivate()
 {
-	if (!m_bSplitMode || !m_pSynth)
+	if (!m_pSynth)
 		return;
 	// Called on switch-from-MU50 (core 0, after m_pCurrentSynth
 	// already moved: no NEW MU50 Render can start after this
@@ -2296,12 +2026,10 @@ size_t CMU50Synth::Render(float* pOutBuffer, size_t nFrames)
 	const bool bDiag = CDiagLog::Get().IsEnabled();
 	const u64 nStartUs = bDiag ? CTimer::Get()->GetClockTicks() : 0;
 
-	// Split mode: m_Lock narrows to switch/park/diag only (see the
-	// header). The audio thread owns H8 + resampler here; diag
-	// counters are audio-thread-written and read by UpdateLCD
-	// between Render calls, as in Nuked's lock-free pattern.
-	if (!m_bSplitMode)
-		m_Lock.Acquire();
+	// m_Lock narrows to switch/park/diag only (see the header).
+	// The audio thread owns H8 + resampler here; diag counters
+	// are audio-thread-written and read by UpdateLCD between
+	// Render calls, as in Nuked's lock-free pattern.
 	if (bDiag)
 	{
 		if (m_nDiagWindowStartUs == 0)
@@ -2329,8 +2057,6 @@ size_t CMU50Synth::Render(float* pOutBuffer, size_t nFrames)
 		if (nElapsedUs > m_nDiagMaxUs)
 			m_nDiagMaxUs = nElapsedUs;
 	}
-	if (!m_bSplitMode)
-		m_Lock.Release();
 
 	return nFrames;
 }
@@ -2346,10 +2072,8 @@ size_t CMU50Synth::Render(s16* pOutBuffer, size_t nFrames)
 	const bool bDiag = CDiagLog::Get().IsEnabled();
 	const u64 nStartUs = bDiag ? CTimer::Get()->GetClockTicks() : 0;
 
-	// Split mode: m_Lock narrows to switch/park/diag only (see the
+	// m_Lock narrows to switch/park/diag only (see the
 	// float overload).
-	if (!m_bSplitMode)
-		m_Lock.Acquire();
 	if (bDiag)
 	{
 		if (m_nDiagWindowStartUs == 0)
@@ -2377,8 +2101,6 @@ size_t CMU50Synth::Render(s16* pOutBuffer, size_t nFrames)
 		if (nElapsedUs > m_nDiagMaxUs)
 			m_nDiagMaxUs = nElapsedUs;
 	}
-	if (!m_bSplitMode)
-		m_Lock.Release();
 
 	return nFrames;
 }
@@ -2402,8 +2124,8 @@ void CMU50Synth::UpdateLCD(CLCD& LCD, unsigned int nTicks)
 	// is released, so it never nests under m_Lock. M3: the window
 	// line's underrun_frames is now the counted ring-empty pulls
 	// (window delta of the cumulative atomic -- the hardcoded 0 is
-	// gone); in split mode swp_us is the SWP core's render time
-	// delta, and a third split line carries the split counters.
+	// gone); swp_us is the SWP core's render time delta, and
+	// a third line carries the split counters.
 	// halted sticks at 1 if the H8 ever stops on an illegal opcode
 	// (cleared only by a system reset).
 	CDiagLog& DiagLog = CDiagLog::Get();
@@ -2438,12 +2160,9 @@ void CMU50Synth::UpdateLCD(CLCD& LCD, unsigned int nTicks)
 			// thread's cumulative atomic (m_nDiagSwpUs is never
 			// written by the split Render path); report the
 			// window delta, like the other windowed fields.
-			if (m_bSplitMode)
-			{
-				const u64 nSwpNow = __atomic_load_n(&m_nSwpRenderUs, __ATOMIC_ACQUIRE);
-				nSwpUs = nSwpNow - m_nDiagLastSwpRenderUs;
-				m_nDiagLastSwpRenderUs = nSwpNow;
-			}
+const u64 nSwpNow = __atomic_load_n(&m_nSwpRenderUs, __ATOMIC_ACQUIRE);
+nSwpUs = nSwpNow - m_nDiagLastSwpRenderUs;
+m_nDiagLastSwpRenderUs = nSwpNow;
 			const u64 nUnderrunNow = __atomic_load_n(&m_nUnderrunFrames, __ATOMIC_ACQUIRE);
 			nUnderrunDelta = nUnderrunNow - m_nDiagLastUnderrunFrames;
 			m_nDiagLastUnderrunFrames = nUnderrunNow;
@@ -2503,7 +2222,7 @@ void CMU50Synth::UpdateLCD(CLCD& LCD, unsigned int nTicks)
 			                static_cast<unsigned long long>(nSciRead),
 			                static_cast<unsigned long long>(nSwpWrites),
 			                static_cast<int>(nNativePeak));
-			// Third diag line, split mode only (M3): the split
+			// Third diag line (M3): the split
 			// counters (cumulative, never reset -- wq_full_waits
 			// and ring_drops must stay 0 for the whole run),
 			// current ring fill + per-window max lag in frames
@@ -2512,31 +2231,28 @@ void CMU50Synth::UpdateLCD(CLCD& LCD, unsigned int nTicks)
 			// Render wall time minus SWP-wait spins over the
 			// window (the H8 + resample load on core 2), swp_pct
 			// is SWP render time over the window (core 3).
-			if (m_bSplitMode)
-			{
-				const u64 nRendered = GetRenderedEnqueued();
-				const u64 nConsumed = GetConsumed();
-				u64 nAudioPct = 0, nSwpPct = 0;
-				if (nWindowUs > 0)
-				{
-					const u64 nBusy = nTotalUs > nWaitUs ? nTotalUs - nWaitUs : 0;
-					nAudioPct = nBusy * 100 / nWindowUs;
-					nSwpPct = nSwpUs * 100 / nWindowUs;
-				}
-				DiagLog.LogLine("window synth=mu50 split wq_full_waits=%llu ring_drops=%llu block_waits=%llu stage_drops=%llu rendered=%llu consumed=%llu quiescent=%u ring_fill=%llu max_lag_frames=%llu wait_us=%llu audio_pct=%llu swp_pct=%llu",
-				                static_cast<unsigned long long>(GetWqFullWaits()),
-				                static_cast<unsigned long long>(GetRingDrops()),
-				                static_cast<unsigned long long>(GetBlockWaits()),
-				                static_cast<unsigned long long>(GetStageDrops()),
-				                static_cast<unsigned long long>(nRendered),
-				                static_cast<unsigned long long>(nConsumed),
-				                static_cast<unsigned>(SplitQueuesQuiescent() ? 1 : 0),
-				                static_cast<unsigned long long>(nRendered - nConsumed),
-				                static_cast<unsigned long long>(nRingHw),
-				                static_cast<unsigned long long>(nWaitUs),
-				                static_cast<unsigned long long>(nAudioPct),
-				                static_cast<unsigned long long>(nSwpPct));
-			}
+const u64 nRendered = GetRenderedEnqueued();
+const u64 nConsumed = GetConsumed();
+u64 nAudioPct = 0, nSwpPct = 0;
+if (nWindowUs > 0)
+{
+	const u64 nBusy = nTotalUs > nWaitUs ? nTotalUs - nWaitUs : 0;
+	nAudioPct = nBusy * 100 / nWindowUs;
+	nSwpPct = nSwpUs * 100 / nWindowUs;
+}
+DiagLog.LogLine("window synth=mu50 split wq_full_waits=%llu ring_drops=%llu block_waits=%llu stage_drops=%llu rendered=%llu consumed=%llu quiescent=%u ring_fill=%llu max_lag_frames=%llu wait_us=%llu audio_pct=%llu swp_pct=%llu",
+                static_cast<unsigned long long>(GetWqFullWaits()),
+                static_cast<unsigned long long>(GetRingDrops()),
+                static_cast<unsigned long long>(GetBlockWaits()),
+                static_cast<unsigned long long>(GetStageDrops()),
+                static_cast<unsigned long long>(nRendered),
+                static_cast<unsigned long long>(nConsumed),
+                static_cast<unsigned>(SplitQueuesQuiescent() ? 1 : 0),
+                static_cast<unsigned long long>(nRendered - nConsumed),
+                static_cast<unsigned long long>(nRingHw),
+                static_cast<unsigned long long>(nWaitUs),
+                static_cast<unsigned long long>(nAudioPct),
+                static_cast<unsigned long long>(nSwpPct));
 		}
 	}
 }

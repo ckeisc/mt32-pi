@@ -68,7 +68,7 @@ int main() {
     CDiagLog::SetLogFile(logfile);
 
     CMU50Synth synth(48000, 1.0f, TMU50Resampler::Cubic);
-    synth.SetSplitMode(true);
+    // Split (dual-core) is the only mode; no SetSplitMode call.
     if (!synth.Initialize()) {
         std::fprintf(stderr, "Initialize failed (need MU50 ROMs at SD:/roms/yamaha)\n");
         return 2;
