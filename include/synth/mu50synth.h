@@ -26,7 +26,6 @@
 #include <circle/types.h>
 
 #include <functional>
-#include <memory>
 #include <vector>
 
 #include "synth/synthbase.h"
@@ -41,7 +40,6 @@
 namespace libmu50
 {
 	class Synth;
-	class EnvelopeShadow;
 }
 
 // Same pattern for the H8 CPU port: only mu50synth.cpp includes the
@@ -274,14 +272,6 @@ private:
 	void PairKeyOn(u64 nCycle, unsigned nVoice);
 	void PairRelease(u64 nCycle, unsigned nVoice);
 	void PairAdvance(u64 nNow);
-	// EnvelopeShadow helpers (Fix 1, audio thread only):
-	// ShadowSampleForCycle maps an H8 cycle to a shadow sample
-	// from the publish anchor (m_nShadowSample /
-	// m_nShadowAnchorCycle). ShadowEnvelopeStatus advances the
-	// shadow voice to the current read moment and returns its
-	// envelope status byte (logging a 0x3f read as before).
-	u64 ShadowSampleForCycle(u64 nCycle) const;
-	u8 ShadowEnvelopeStatus(unsigned nChan);
 	// The firmware's note-off scan, replicated on the Pi side
 	// (H8TRACE §2): first voice 0->31 with flag=1 AND matching
 	// (channel, pitch) in the work-RAM voice table (base 0x207e00,
@@ -511,29 +501,6 @@ private:
 		u8 Status[5] = {}; // filter, envelope, glo, panl, panr
 	};
 	TVoiceOverlay m_VoiceOverlay[32];
-	// EnvelopeShadow (Fix 1): core-2 copy of the 32 voice envelopes
-	// (libmu50::EnvelopeShadow, created in the constructor). The
-	// audio thread mirrors every firmware envelope write into it
-	// (OnH8SwpWrite) and answers the register-0x01 envelope slot
-	// from it, advanced to the read moment (OnH8SwpRead), instead
-	// of the per-block snapshot + KeyOnStatus overlay above. The
-	// overlay is still maintained and still serves the filter /
-	// mixer slots. The shadow is audio-thread only; the SWP thread
-	// never touches it. Held by unique_ptr because the header is
-	// C++14 and only forward-declares libmu50 (the destructor is
-	// defined in mu50synth.cpp, where the type is complete).
-	std::unique_ptr<libmu50::EnvelopeShadow> m_pEnvelopeShadow;
-	// EnvelopeShadow time base (audio thread only): the shadow
-	// sample at the last AdvanceH8 publish and the H8 cycle at
-	// that publish. ShadowSampleForCycle() maps an H8 cycle to a
-	// shadow sample from this anchor: the shadow sample at the
-	// anchor plus the H8 cycles since, at 44100 samples per
-	// 10,000,000 cycles. Both advance at each publish (the shadow
-	// by nNativeFrames, the cycle to the H8 cycle at the publish),
-	// so they stay in lockstep; a read inside the current block
-	// adds the cycles elapsed since the anchor.
-	u64 m_nShadowSample = 0;
-	u64 m_nShadowAnchorCycle = 0;
 	// Finding 7: which voices have had a glo (0x2e) / pan (0x2f)
 	// write since construction, one bit per (voice, reg): bit
 	// (chan*2 + (reg == 0x2f)). The shadow seeds glo/pan at 0xff

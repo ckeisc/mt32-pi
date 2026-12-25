@@ -121,23 +121,6 @@ public:
         for (unsigned i = 0; i < steps; ++i)
             envelope_[chan].step(i);
     }
-    // Advance one voice's envelope from sample `from_sample`
-    // (inclusive) to sample `to_sample` (exclusive), passing the
-    // real sample counter to each step so the interpolation dither
-    // matches the core's own stepping. EnvelopeShadow use: the
-    // shadow advances a voice's copy to the exact moment of a
-    // status read. No-op when to_sample <= from_sample.
-    void step_envelope_range(int chan, std::uint32_t from_sample, std::uint32_t to_sample) noexcept {
-        for (std::uint32_t s = from_sample; s < to_sample; ++s)
-            envelope_[chan].step(s);
-    }
-    // True when the voice's envelope has finished (DECAY_DONE):
-    // step() is a no-op for it, so EnvelopeShadow::advance_all
-    // skips it. Note this is NOT the active() predicate: a
-    // DECAY_DONE voice at a loud sustain level is still sounding.
-    bool envelope_done(int chan) const noexcept {
-        return envelope_[chan].m_envelope_mode == EnvelopeBlock::DECAY_DONE;
-    }
     // Voice-state accessors for HEAD swp00_device::state_r (register
     // 0x01 readback): filter / mixer status bytes and the device
     // sample counter.

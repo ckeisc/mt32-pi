@@ -87,6 +87,19 @@ void CheckGolden(const char* name, const KeyOnRegs& r, const std::uint8_t expect
     }
 }
 
+// EnvelopeReadIsSilent: the trace logs envelope reads in the
+// "already silent" range. Killing readings (level >= 0x38) must
+// log; clearly-sounding readings must not.
+void CheckSilent(const char* name, std::uint8_t nStatus, bool bWantSilent) {
+    const bool bGot = libmu50::EnvelopeReadIsSilent(nStatus);
+    if (bGot != bWantSilent) {
+        std::fprintf(stderr, "SILENT FAIL %s: status %02x -> %s, want %s\n",
+                     name, nStatus, bGot ? "silent" : "sounding",
+                     bWantSilent ? "silent" : "sounding");
+        ++g_failures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -174,6 +187,25 @@ int main() {
     }
     std::fprintf(stderr, "goldens: %d failures\n", g_failures);
 
+    // EnvelopeReadIsSilent: the observed killing readings (level
+    // >= 0x38) must log; clearly-sounding readings must not.
+    // 0xc1 is a DECAY_DONE voice at a loud sustain level (level
+    // 0x01) -- sounding, not silent. 0xff is DECAY_DONE at max
+    // attenuation -- silent.
+    CheckSilent("killing-0x38", 0x38, true);
+    CheckSilent("killing-0x3a", 0x3a, true);
+    CheckSilent("killing-0x3b", 0x3b, true);
+    CheckSilent("killing-0x3f", 0x3f, true);
+    CheckSilent("boundary-0x37", 0x37, false);
+    CheckSilent("loud-0x00", 0x00, false);
+    CheckSilent("mid-0x10", 0x10, false);
+    CheckSilent("mid-0x20", 0x20, false);
+    CheckSilent("decay-done-loud-0xc1", 0xc1, false);
+    CheckSilent("decay-done-silent-0xff", 0xff, true);
+    CheckSilent("decay-loud-0x81", 0x81, false);
+    CheckSilent("decay-quiet-0xb8", 0xb8, true);
+    std::fprintf(stderr, "silent-range: %d failures\n", g_failures);
+
     // 4000 seeded random cases vs the directly-driven scratch core.
     Rng rng{0x4b45594f4e535441ULL}; // "KEYONSTA"
     int mismatches = 0;
@@ -217,6 +249,6 @@ int main() {
         std::fprintf(stderr, "keyon_test: FAIL (%d failures)\n", g_failures);
         return 1;
     }
-    std::fprintf(stderr, "keyon_test: PASS (8 goldens, 4000 random, 0 mismatches)\n");
+    std::fprintf(stderr, "keyon_test: PASS (8 goldens, 12 silent-range, 4000 random, 0 mismatches)\n");
     return 0;
 }
