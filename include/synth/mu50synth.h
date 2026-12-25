@@ -128,6 +128,22 @@ public:
 	u64 GetRenderedEnqueued();
 	u64 GetConsumed();
 	u64 GetUnderrunFrames(); // cumulative silence-inserted pulls
+	// Test-only voice state (see ForceReleaseAllVoices): the
+	// SWP-published snapshot envelope byte (slot 1) for a voice,
+	// the same raw single-byte read the stuck scan uses
+	// (single-copy atomic; may be one block stale). 0xff is
+	// DECAY_DONE at max attenuation (silent); level bits
+	// (byte & 0x3f) < 0x20 mean the voice is still audible.
+	// Out-of-range channel returns 0xff (silent).
+	u8 GetVoiceEnvelopeStatus(unsigned nChan) const;
+	// Test-only: whether a release write (reg 0x28 bit 7) has been
+	// recorded for a voice since its last key-on (the overlay's
+	// bReleased flag, audio-thread-owned; read here from the test
+	// thread, single byte, benign race like IsActive's counters).
+	// After AllSoundOff's force-release this is true for all 32
+	// voices; the firmware's CC120/123 path alone would only set
+	// it for voices in its own table. Out-of-range returns false.
+	bool GetVoiceReleased(unsigned nChan) const;
 	// M4 switch park/reactivate (mirror Nuked's SplitActivate /
 	// SplitDeactivate, called from CMT32Pi::SwitchSynth).
 	// Deactivate parks the SWP worker and waits for audio-idle;
@@ -245,6 +261,18 @@ private:
 	// Drain the MIDI staging queue into SCI1 (split mode, audio
 	// thread only, called at each AdvanceH8).
 	void DrainMidiStage();
+
+	// Force-release all 32 SWP voices directly (audio thread only,
+	// called from DrainMidiStage for stage kind 3). Writes reg 0x28
+	// with bit 7 set (decay speed 0xfe) then reg 0x29 = 0xff (target
+	// silence) per voice through OnH8SwpWrite -- the exact path the
+	// firmware's own release writes take (W FIFO + shadow + overlay
+	// + trace), but bypassing the firmware's voice table: a voice
+	// the firmware forgot (lost note-off) never gets a release from
+	// the CC120/123 path, so AllSoundOff releases it here instead.
+	// A voice already at DECAY_DONE on a loud sustain level has a
+	// no-op envelope step(), so only a fresh release write moves it.
+	void ForceReleaseAllVoices();
 
 	// Queue one short message's bytes into SCI1 RX (Nuked byte-length
 	// rules: 2 bytes for 0xC0/0xD0 channel messages, 3 otherwise;
@@ -509,7 +537,10 @@ private:
 	mu50spsc::TSpscQueue<TPublishedBlock, 16> m_PublishedBlocks;
 	// MIDI staging: MIDI-thread produces,
 	// audio drains at each AdvanceH8. Kind 0 = SysEx byte (nB0),
-	// 1 = short message (nB0/nB1/nB2), 2 = AllSoundOff control.
+	// 1 = short message (nB0/nB1/nB2), 2 = AllSoundOff control,
+	// 3 = AllSoundOff force-release (audio thread writes the
+	// release pair to all 32 SWP voices directly; see
+	// ForceReleaseAllVoices).
 	// Staging (not a spinlock around the H8's SCI queue) is the
 	// M2 threading shape: the H8 object stays single-threaded
 	// (audio only, zero H8 changes, exact MIDI timing preserved --

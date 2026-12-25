@@ -29,6 +29,10 @@
 #                    voice regs + 66 write/readback pairs (Finding 7 mask)
 #     xg_render      full MIDI render harness (split-only, filter mode,
 #                    FIFO cap for the tiny-queue stress)
+#     allsoundoff_test  AllSoundOff force-release gate: a guitar voice
+#                    left unreleased (lost note-off shape) must reach
+#                    DECAY_DONE at a loud level, then AllSoundOff must
+#                    silence it within 2 s and release all 32 voices
 #
 # Build:  make           (all binaries into build/)
 #         make unit      (unit tier only)
@@ -67,7 +71,8 @@ BUILD := build
 
 UNIT_BINS := $(BUILD)/smoke $(BUILD)/meg_state $(BUILD)/swp00_0277 \
              $(BUILD)/keyon_test $(BUILD)/render_guards $(BUILD)/pr17110
-ENGINE_BINS := $(BUILD)/reg_scan $(BUILD)/xg_render $(BUILD)/meg_offsets
+ENGINE_BINS := $(BUILD)/reg_scan $(BUILD)/xg_render $(BUILD)/meg_offsets \
+             $(BUILD)/allsoundoff_test
 
 .PHONY: all unit engine check clean stress render-check
 
@@ -107,6 +112,9 @@ $(BUILD)/xg_render: xg_render.cpp $(ENGINE) | $(BUILD)
 $(BUILD)/meg_offsets: meg_offsets.cpp $(ENGINE) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ meg_offsets.cpp $(ENGINE)
 
+$(BUILD)/allsoundoff_test: allsoundoff_test.cpp $(ENGINE) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ allsoundoff_test.cpp $(ENGINE)
+
 check: unit engine
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
@@ -115,6 +123,7 @@ check: unit engine
 	./$(BUILD)/render_guards
 	./$(BUILD)/pr17110
 	./$(BUILD)/reg_scan
+	./$(BUILD)/allsoundoff_test
 	$(MAKE) render-check
 
 # Render regression test: Musithm fixtures through xg_render, levels

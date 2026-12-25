@@ -982,6 +982,14 @@ void CMU50Synth::DrainMidiStage()
 			m_bSustainedNotes = false;
 			CSynthBase::AllSoundOff();
 		}
+		else if (Stage.nKind == 3)
+		{
+			// AllSoundOff force-release: release every SWP voice
+			// directly, bypassing the firmware voice table (a
+			// voice the firmware forgot never gets a release from
+			// the CC120/123 path above).
+			ForceReleaseAllVoices();
+		}
 	}
 }
 
@@ -1188,8 +1196,17 @@ void CMU50Synth::AllSoundOff()
 		// all on the audio thread. No m_Lock (see
 		// HandleMIDIShortMessage). The H8 and register core
 		// are NOT reset here: the firmware owns the voice state.
+		// But the firmware's CC120/123 path releases voices
+		// through its own voice table, and a voice it forgot
+		// (lost note-off: the E1M1 hang, Dec 25) never gets one,
+		// so also stage a force-release: the drain writes the
+		// release pair to all 32 SWP voices directly, bypassing
+		// the firmware table (see ForceReleaseAllVoices).
 		const TMidiStage Stage{ 2, 0, 0, 0 };
 		if (!m_MidiStage.TryPush(Stage))
+			__atomic_add_fetch(&m_nStageDrops, 1, __ATOMIC_RELAXED);
+		const TMidiStage ForceStage{ 3, 0, 0, 0 };
+		if (!m_MidiStage.TryPush(ForceStage))
 			__atomic_add_fetch(&m_nStageDrops, 1, __ATOMIC_RELAXED);
 	}
 
@@ -1207,6 +1224,56 @@ void CMU50Synth::AllSoundOff()
 	// Reset MIDI monitor. With an H8 the drain does this.
 	if (!m_pH8)
 		CSynthBase::AllSoundOff();
+}
+
+void CMU50Synth::ForceReleaseAllVoices()
+{
+	// Audio thread only (called from DrainMidiStage for stage kind
+	// 3). The firmware's CC120/123 path releases voices through
+	// its own voice table, and a voice it forgot (lost note-off:
+	// the E1M1 hang, Dec 25) never gets one -- its envelope sits
+	// frozen in DECAY_DONE at a loud sustain level, sounding at
+	// constant volume until the voice is stolen. Release every
+	// voice directly, through OnH8SwpWrite: the exact path the
+	// firmware's own release writes take (W FIFO + shadow +
+	// overlay + trace), so ordering, backpressure, and the trace
+	// W log are identical. Per voice: reg 0x28 with bit 7 set
+	// (decay speed 0xfe, fast release) then reg 0x29 = 0xff
+	// (target silence) -- the same pair the firmware writes at a
+	// note-off. Register address (rchan window,
+	// Synth::write_register): reg 0x28 -> 0x500|(v<<1), reg 0x29
+	// -> 0x501|(v<<1); verified against the Dec 25 Pi W log
+	// (voice 29 release: 0x53a=0xdc, 0x53b=0xff). OnH8SwpWrite
+	// no-ops when m_pSynth is null, so a call before Initialize
+	// is harmless.
+	if (!m_pH8)
+		return;
+	const u64 nCycle = m_pH8->cycles();
+	for (unsigned nVoice = 0; nVoice < 32; ++nVoice)
+	{
+		const u16 nAddr28 = static_cast<u16>(0x500 | (nVoice << 1));
+		const u16 nAddr29 = static_cast<u16>(0x501 | (nVoice << 1));
+		OnH8SwpWrite(nCycle, nAddr28, 0xfe);
+		OnH8SwpWrite(nCycle, nAddr29, 0xff);
+	}
+}
+
+u8 CMU50Synth::GetVoiceEnvelopeStatus(unsigned nChan) const
+{
+	// Test-only (see the header): the SWP-published snapshot
+	// envelope byte, the same raw single-byte read the stuck scan
+	// uses (single-copy atomic; may be one block stale).
+	if (nChan >= 32)
+		return 0xff;
+	return m_StateSnapVoice[nChan][1];
+}
+
+bool CMU50Synth::GetVoiceReleased(unsigned nChan) const
+{
+	// Test-only (see the header).
+	if (nChan >= 32)
+		return false;
+	return m_VoiceOverlay[nChan].bReleased;
 }
 
 void CMU50Synth::SetMasterVolume(u8 nVolume)

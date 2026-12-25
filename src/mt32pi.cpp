@@ -1495,6 +1495,8 @@ void CMT32Pi::ProcessEventQueue()
 					m_pEmuSCSynth->AllSoundOff();
 				if (m_pNukedSC55Synth)
 					m_pNukedSC55Synth->AllSoundOff();
+				if (m_pMU50Synth)
+					m_pMU50Synth->AllSoundOff();
 				break;
 
 			case TEventType::DisplayImage:
