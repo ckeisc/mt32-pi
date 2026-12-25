@@ -135,8 +135,63 @@ public:
 		ReasonEnv0x3f   = 0x02,	// a 0x01 envelope read returned 0x3f
 		ReasonStuckVoice = 0x04,	// a voice sounding >5 s after release
 		ReasonAutoStop  = 0x08,	// song end + 10 s silence (final dump)
-		ReasonRamDump   = 0x10	// a work-RAM dump was written (see below)
+		ReasonRamDump   = 0x10,	// a work-RAM dump was written (see below)
+		ReasonPairs     = 0x20	// note-on/note-off pair lines were written
 	};
+
+	// Note-on/note-off pair log (RAMDUMP_RESULT §3): a compact
+	// per-note lifecycle log so a lost note-off can be traced to
+	// its exact step -- the table lookup, the release write, or
+	// the decay to silence. The synth (audio thread) tracks each
+	// MIDI note and logs three line kinds into a structured ring;
+	// Drain (core 1) formats them as P lines into mu50-trace.log:
+	//   P ON <cycle> <ch> <pitch> <vel> <voice>
+	//     the key-on trigger's cycle and the voice the firmware
+	//     allocated (voice -1 = the key-on was never observed).
+	//   P OFF <cycle> <ch> <pitch> <voice_found> <release_issued> <release_cycle>
+	//     the note-off's drain cycle, the voice the table lookup
+	//     would find (scan 0->31, flag=1 AND matching (ch,pitch);
+	//     -1 = no voice), 1 when a release W write (reg 0x28 bit
+	//     7) for that voice followed within the window (50 ms of
+	//     H8 cycles, covering the SCI backlog), and its cycle
+	//     (0 when no release). The release_cycle is a trailing
+	//     field: a 5-field reader still parses the first five
+	//     fields unchanged.
+	//   P SILENT <cycle> <voice> <ch> <pitch>
+	//     a released voice reached silence (envelope DECAY_DONE
+	//     with level >= 0x800). A released voice with no SILENT
+	//     line (and still audible) is a release that was not
+	//     processed; the stuck detector covers it as reason 0.
+	// Gated by [mu50_pairs] enabled in mt32-pi.cfg; DEFAULT OFF,
+	// independent of [mu50_trace] (the P lines land in
+	// mu50-trace.log when the trace itself is off, like the D
+	// lines). When disabled, LogPair is a no-op and nothing is
+	// allocated. The ring is linear-append to its cap, then counts
+	// the overflow (like the 0x3f log) instead of dropping --
+	// a dropped pair line would break the pairing analysis.
+	// Pairing after a run: pair ON/OFF by (channel, pitch) in
+	// cycle order. An OFF with release_issued=0 is a lost release:
+	// voice_found=-1 means the table lookup failed (flag not set
+	// or (ch,pitch) not in the table); a voice found but no
+	// release means the firmware found it but did not release it.
+	enum TPairKind : u8
+	{
+		PairOn = 0,	// note-on, voice allocated at the key-on trigger
+		PairOff = 1,	// note-off, table lookup + release outcome
+		PairSilent = 2	// released voice decayed to silence
+	};
+
+	bool IsPairsEnabled() const { return m_bPairsEnabled; }
+
+	// Audio thread (CMU50Synth): append one pair-log entry.
+	// nKind is TPairKind; nVoice is the allocated voice (ON),
+	// the table lookup's voice (OFF, -1 = none), or the voice
+	// that went silent (SILENT); bReleaseIssued and nReleaseCycle
+	// are meaningful for OFF only (0 otherwise). No-op unless
+	// pairs are enabled. Marks the session active (the Drain
+	// auto-stop reads it).
+	void LogPair(u64 nCycle, u8 nKind, u8 nChan, u8 nPitch, u8 nVel,
+	             s8 nVoice, u8 bReleaseIssued, u64 nReleaseCycle);
 
 	// H8 work-RAM dump (H8TRACE §7): snapshots of the firmware's
 	// 64 KiB work RAM (H8 0x200000-0x20FFFF) around the (ch-idx 1,
@@ -276,6 +331,17 @@ public:
 	u64 GetRamDumps() const;	// work-RAM dumps submitted
 	u64 GetRamDumpDropped() const;	// dumps dropped (no slot / cap)
 	u64 GetRamDumpWritten() const;	// .bin files written to SD
+	u64 GetPairsLogged() const;	// pair-log entries appended
+	u64 GetPairsDropped() const;	// pair entries past the cap
+	// Test/diagnostic readback: a pair-log entry by index
+	// (0-based, per boot). Returns false when no such entry was
+	// logged. Single-threaded use only: the host test calls it
+	// after Render, never while Drain is writing (the host test
+	// never calls Drain). The ring is linear-append, so entries
+	// stay readable after Drain.
+	bool GetPairEntry(u64 nIndex, u8& nKind, u64& nCycle, u8& nChan,
+	                  u8& nPitch, u8& nVel, s8& nVoice,
+	                  u8& bReleaseIssued, u64& nReleaseCycle);
 	// Test/diagnostic readback: a submitted dump's summary fields
 	// by dump index (0-based, per boot). Returns false when no such
 	// dump was submitted (or the slot was already freed by Drain).
@@ -401,8 +467,33 @@ private:
 	// and sets m_bFileBroken).
 	bool WriteRamDumpSlot(TRamDumpSlot& Slot);	// Drain only
 
+	// Note-on/note-off pair-log entry (see LogPair): one struct
+	// per P line, appended by the audio thread, formatted by
+	// Drain. 24 bytes; the ring holds a whole E1M1 (~7,000 lines)
+	// with room for denser songs.
+	struct TPairEntry
+	{
+		u64 nCycle;	// H8 cycle of the event (ON: key-on trigger)
+		u64 nReleaseCycle;	// OFF: cycle of the release write (0 = none)
+		u8 nKind;	// TPairKind
+		u8 nChan;	// MIDI channel index (0-based)
+		u8 nPitch;	// MIDI pitch
+		u8 nVel;	// ON: velocity; OFF/SILENT: 0
+		s8 nVoice;	// ON: allocated voice; OFF: lookup voice (-1 = none)
+		u8 bReleaseIssued;	// OFF only: a release write followed
+	};
+	static constexpr size_t PairCapacity = 32768;	// pair entries kept whole
+	// Write every undumped pair entry as P lines into
+	// mu50-trace.log. Drain only, core 1. Not rate-limited: it
+	// runs on every Drain call, so the ring is continuously
+	// drained and a long song cannot fill it. Returns true when
+	// at least one line was written. On an SD error it sets
+	// m_bFileBroken and returns false.
+	bool WritePairs();	// Drain only
+
 	bool m_bEnabled;
 	bool m_bRamDumpEnabled;
+	bool m_bPairsEnabled;
 	TRamDumpSlot m_RamDumpSlots[RamDumpSlots];
 	CSpinLock m_RamDumpLock;	// slot claim / state only, never I/O
 	u64 m_nRamDumpNext;	// next dump index (audio assigns, monotonic)
@@ -456,6 +547,15 @@ private:
 	TStuckVoice* m_pStuckLog;
 	u64 m_nStuckIn;		// producer append index (monotonic)
 	u64 m_nStuckDumped;	// Drain only: reports already written
+	// Note-on/note-off pair log (heap, linear append to
+	// PairCapacity, then stop + count). Single producer (audio
+	// thread): payload first, then the RELEASE store of the
+	// index, like the 0x3f log.
+	TPairEntry* m_pPairLog;
+	u64 m_nPairIn;		// producer append index (monotonic)
+	u64 m_nPairDumped;	// Drain only: entries already written
+	u64 m_nPairDropped;	// producer: entries past the cap
+	u64 m_nPairLastSyncUs;	// Drain only: last f_sync of pair lines
 	// Received-MIDI-bytes ring (heap, circular byte ring).
 	u8* m_pMidiRing;
 	u64 m_nMidiIn;		// producer byte index (monotonic)

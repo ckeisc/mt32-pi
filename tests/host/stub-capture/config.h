@@ -11,6 +11,7 @@ public:
   bool OutputCaptureEnabled = false;
   bool MU50TraceEnabled = false;
   bool MU50RamDumpEnabled = false;
+  bool MU50PairsEnabled = false;
   int AudioSampleRate = 48000;
 };
 #endif

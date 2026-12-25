@@ -147,6 +147,10 @@ BEGIN_SECTION(mu50_ramdump)
 CFG(enabled,			bool,				MU50RamDumpEnabled,		false						)
 END_SECTION
 
+BEGIN_SECTION(mu50_pairs)
+CFG(enabled,			bool,				MU50PairsEnabled,		false						)
+END_SECTION
+
 #undef BEGIN_SECTION
 #undef CFG
 #undef END_SECTION

@@ -31,6 +31,7 @@
 CMU50Trace::CMU50Trace()
 :	m_bEnabled(false),
 	m_bRamDumpEnabled(false),
+	m_bPairsEnabled(false),
 	m_nRamDumpNext(0),
 	m_nRamDumpSubmitted(0),
 	m_nRamDumpDropped(0),
@@ -70,6 +71,11 @@ CMU50Trace::CMU50Trace()
 	m_pStuckLog(nullptr),
 	m_nStuckIn(0),
 	m_nStuckDumped(0),
+	m_pPairLog(nullptr),
+	m_nPairIn(0),
+	m_nPairDumped(0),
+	m_nPairDropped(0),
+	m_nPairLastSyncUs(0),
 	m_pMidiRing(nullptr),
 	m_nMidiIn(0),
 	m_nMidiDumped(0),
@@ -133,6 +139,26 @@ void CMU50Trace::Initialize()
 			CDiagLog::Get().LogLine("mu50 ramdump enabled slots=%u bytes=%u",
 			                        static_cast<unsigned>(RamDumpSlots),
 			                        static_cast<unsigned>(RamDumpBytes));
+		}
+	}
+	// Note-on/note-off pair log: independent of the trace rings
+	// (its own ring, and its P lines go into mu50-trace.log even
+	// when the trace itself is off, like the D lines).
+	m_bPairsEnabled = pConfig->MU50PairsEnabled;
+	if (m_bPairsEnabled)
+	{
+		m_pPairLog = new TPairEntry[PairCapacity];
+		if (!m_pPairLog)
+		{
+			// Out of heap (should not happen: ~768 KiB of a
+			// ~470 MiB heap): disable rather than run with no ring.
+			CDiagLog::Get().LogLine("mu50 pairs allocation failed");
+			m_bPairsEnabled = false;
+		}
+		else
+		{
+			CDiagLog::Get().LogLine("mu50 pairs enabled entries=%u",
+			                        static_cast<unsigned>(PairCapacity));
 		}
 	}
 	if (!pConfig->MU50TraceEnabled)
@@ -311,6 +337,41 @@ void CMU50Trace::LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nRelease
 	RequestDump(ReasonStuckVoice);
 }
 
+void CMU50Trace::LogPair(u64 nCycle, u8 nKind, u8 nChan, u8 nPitch, u8 nVel,
+                         s8 nVoice, u8 bReleaseIssued, u64 nReleaseCycle)
+{
+	if (!m_bPairsEnabled)
+		return;
+	// Mark the session active (the Drain auto-stop reads it).
+	if (!__atomic_load_n(&m_bSessionActive, __ATOMIC_RELAXED))
+		__atomic_store_n(&m_bSessionActive, true, __ATOMIC_RELEASE);
+	// Linear append to the cap, then stop + count (like the 0x3f
+	// log): a dropped pair line would break the pairing analysis,
+	// so the ring is sized for a whole E1M1 (~7,000 lines) with
+	// room for denser songs, and an overflow is counted loudly
+	// instead of silently overwriting. Audio thread only (plain
+	// read of m_nPairIn is fine); payload first, then the RELEASE
+	// store of the index, so Drain only ever sees fully-written
+	// entries.
+	const u64 nIn = m_nPairIn;
+	if (nIn < PairCapacity)
+	{
+		m_pPairLog[nIn].nCycle = nCycle;
+		m_pPairLog[nIn].nReleaseCycle = nReleaseCycle;
+		m_pPairLog[nIn].nKind = nKind;
+		m_pPairLog[nIn].nChan = nChan;
+		m_pPairLog[nIn].nPitch = nPitch;
+		m_pPairLog[nIn].nVel = nVel;
+		m_pPairLog[nIn].nVoice = nVoice;
+		m_pPairLog[nIn].bReleaseIssued = bReleaseIssued;
+		__atomic_store_n(&m_nPairIn, nIn + 1, __ATOMIC_RELEASE);
+	}
+	else
+	{
+		__atomic_add_fetch(&m_nPairDropped, 1, __ATOMIC_RELAXED);
+	}
+}
+
 void CMU50Trace::LogUartError(int nError)
 {
 	if (!m_bEnabled)
@@ -369,9 +430,9 @@ void CMU50Trace::LogMidiBytes(const u8* pData, size_t nBytes, u8 nSource)
 void CMU50Trace::NoteActivity()
 {
 	// The activity timestamp drives the 10 s auto-stop for the
-	// trace AND the ramdump (a ramdump-only session still needs
-	// its final close), so either feature keeps it fresh.
-	if (!m_bEnabled && !m_bRamDumpEnabled)
+	// trace AND the ramdump AND the pairs (a pairs-only session
+	// still needs its final close), so any feature keeps it fresh.
+	if (!m_bEnabled && !m_bRamDumpEnabled && !m_bPairsEnabled)
 		return;
 	__atomic_store_n(&m_nLastActivityUs, CTimer::Get()->GetClockTicks(), __ATOMIC_RELAXED);
 }
@@ -385,10 +446,10 @@ void CMU50Trace::RequestDump(u8 nReasons)
 
 void CMU50Trace::RequestStop()
 {
-	// Either feature may be the reason a session exists; the
-	// stop request finalizes both (the trace file and any pending
-	// RAM dumps).
-	if (!m_bEnabled && !m_bRamDumpEnabled)
+	// Any feature may be the reason a session exists; the
+	// stop request finalizes all of them (the trace file and any pending
+	// RAM dumps / pair lines).
+	if (!m_bEnabled && !m_bRamDumpEnabled && !m_bPairsEnabled)
 		return;
 	__atomic_store_n(&m_bStopRequested, true, __ATOMIC_RELEASE);
 }
@@ -466,7 +527,7 @@ bool CMU50Trace::SubmitRamDump(u8 nReason, u64 nCycle, const u8* pRam)
 CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
 {
 	TDrainOutcome Outcome{ TDrainEvent::None, 0 };
-	if (!m_bEnabled && !m_bRamDumpEnabled)
+	if (!m_bEnabled && !m_bRamDumpEnabled && !m_bPairsEnabled)
 		return Outcome;
 	const u64 nNowUs = CTimer::Get()->GetClockTicks();
 	const bool bActive = __atomic_load_n(&m_bSessionActive, __ATOMIC_ACQUIRE);
@@ -513,6 +574,27 @@ CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
 			bFailed = true;
 		}
 		// No Ready slots is not a failure: nothing to do.
+	}
+	// Note-on/note-off pair lines (core 1): every undumped entry
+	// as P lines into mu50-trace.log. Not rate-limited: it runs
+	// on every Drain call, so the ring is continuously drained
+	// and a long song cannot fill it. Runs even when the trace
+	// itself is off, like the RAM dumps above.
+	if (m_bPairsEnabled && !m_bFileBroken)
+	{
+		const bool bWrote = WritePairs();
+		if (bWrote)
+		{
+			bDumped = true;
+			nReasonsOut = static_cast<u8>(nReasonsOut | ReasonPairs);
+		}
+		if (m_bFileBroken)
+		{
+			// WritePairs sets it on an SD error (pair lines
+			// may still have landed first; the failure wins).
+			bFailed = true;
+		}
+		// No undumped entries is not a failure: nothing to do.
 	}
 	if (!m_bEnabled)
 	{
@@ -765,6 +847,130 @@ bool CMU50Trace::WriteRamDumpSlot(TRamDumpSlot& Slot)
 	return true;
 }
 
+bool CMU50Trace::WritePairs()
+{
+	// Drain only, core 1. Write every undumped pair entry as a P
+	// line into mu50-trace.log (appended at the current file
+	// position, so P lines interleave with D lines and trace dump
+	// sections in Drain order; all are timestamped by H8 cycle,
+	// so they correlate). Returns true when at least one line was
+	// written. On an SD error it sets m_bFileBroken and returns
+	// false (the entries stay undumped but are not retried this
+	// session -- the file is broken, and Drain resets on the
+	// final dump like the trace file). The f_sync is rate-limited
+	// to one per 2 s (the dump cooldown): per-write syncs would
+	// cost an SD flush per Drain call at ~24 pair lines/s, while
+	// the final dump's f_sync still makes the whole log durable
+	// at session end.
+	const u64 nIn = __atomic_load_n(&m_nPairIn, __ATOMIC_ACQUIRE);
+	if (nIn <= m_nPairDumped)
+		return false;
+	if (!OpenTraceFile())
+	{
+		m_bFileBroken = true;
+		return false;
+	}
+	char sChunkBuf[4096];
+	size_t nChunkLen = 0;
+	char sLine[128];
+	for (u64 i = m_nPairDumped; i < nIn; ++i)
+	{
+		const TPairEntry& P = m_pPairLog[i];
+		int nLine = 0;
+		switch (P.nKind)
+		{
+		case PairOn:
+			nLine = snprintf(sLine, sizeof sLine, "P ON %llu %u %u %u %d\n",
+			                 static_cast<unsigned long long>(P.nCycle),
+			                 static_cast<unsigned>(P.nChan),
+			                 static_cast<unsigned>(P.nPitch),
+			                 static_cast<unsigned>(P.nVel),
+			                 static_cast<int>(P.nVoice));
+			break;
+		case PairOff:
+			nLine = snprintf(sLine, sizeof sLine, "P OFF %llu %u %u %d %u %llu\n",
+			                 static_cast<unsigned long long>(P.nCycle),
+			                 static_cast<unsigned>(P.nChan),
+			                 static_cast<unsigned>(P.nPitch),
+			                 static_cast<int>(P.nVoice),
+			                 static_cast<unsigned>(P.bReleaseIssued),
+			                 static_cast<unsigned long long>(P.nReleaseCycle));
+			break;
+		case PairSilent:
+		default:
+			nLine = snprintf(sLine, sizeof sLine, "P SILENT %llu %d %u %u\n",
+			                 static_cast<unsigned long long>(P.nCycle),
+			                 static_cast<int>(P.nVoice),
+			                 static_cast<unsigned>(P.nChan),
+			                 static_cast<unsigned>(P.nPitch));
+			break;
+		}
+		if (nLine < 0 || nChunkLen + static_cast<size_t>(nLine) >= sizeof sChunkBuf)
+		{
+			if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+			{
+				m_bFileBroken = true;
+				return false;
+			}
+			nChunkLen = 0;
+		}
+		memcpy(sChunkBuf + nChunkLen, sLine, static_cast<size_t>(nLine));
+		nChunkLen += static_cast<size_t>(nLine);
+	}
+	if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+	{
+		m_bFileBroken = true;
+		return false;
+	}
+	m_nPairDumped = nIn;
+	const u64 nNowUs = CTimer::Get()->GetClockTicks();
+	if (m_nPairLastSyncUs == 0 || nNowUs - m_nPairLastSyncUs >= DumpCooldownUs)
+	{
+		if (f_sync(&m_File) != FR_OK)
+		{
+			CDiagLog::Get().LogLine("mu50 pairs sync failed");
+			m_bFileBroken = true;
+			return false;
+		}
+		m_nPairLastSyncUs = nNowUs;
+	}
+	return true;
+}
+
+u64 CMU50Trace::GetPairsLogged() const
+{
+	return __atomic_load_n(&m_nPairIn, __ATOMIC_RELAXED);
+}
+
+u64 CMU50Trace::GetPairsDropped() const
+{
+	return __atomic_load_n(&m_nPairDropped, __ATOMIC_RELAXED);
+}
+
+bool CMU50Trace::GetPairEntry(u64 nIndex, u8& nKind, u64& nCycle, u8& nChan,
+                              u8& nPitch, u8& nVel, s8& nVoice,
+                              u8& bReleaseIssued, u64& nReleaseCycle)
+{
+	if (!m_bPairsEnabled)
+		return false;
+	// Only entries the audio thread has fully appended (the
+	// RELEASE store of m_nPairIn publishes them). Single-threaded
+	// use only: the host test reads after Render, never while
+	// Drain is writing (the host test never calls Drain).
+	if (nIndex >= __atomic_load_n(&m_nPairIn, __ATOMIC_ACQUIRE))
+		return false;
+	const TPairEntry& P = m_pPairLog[nIndex];
+	nKind = P.nKind;
+	nCycle = P.nCycle;
+	nChan = P.nChan;
+	nPitch = P.nPitch;
+	nVel = P.nVel;
+	nVoice = P.nVoice;
+	bReleaseIssued = P.bReleaseIssued;
+	nReleaseCycle = P.nReleaseCycle;
+	return true;
+}
+
 u64 CMU50Trace::GetRamDumps() const
 {
 	return __atomic_load_n(&m_nRamDumpSubmitted, __ATOMIC_RELAXED);
@@ -860,7 +1066,7 @@ bool CMU50Trace::WriteDump(u8 nReasons, bool bFinal)
 	if (!WriteLine(sLine))
 		goto fail;
 	snprintf(sLine, sizeof sLine,
-	         "# counters: uart_overrun=%llu uart_framing=%llu uart_break=%llu uart_parity=%llu sci_overrun=%llu sci_depth_max=%llu midi_bytes=%llu (serial=%llu usb=%llu ringbuf=%llu) w_entries=%llu r_entries=%llu r_dropped=%llu stuck=%llu stuck_dropped=%llu dumps=%llu\n",
+	         "# counters: uart_overrun=%llu uart_framing=%llu uart_break=%llu uart_parity=%llu sci_overrun=%llu sci_depth_max=%llu midi_bytes=%llu (serial=%llu usb=%llu ringbuf=%llu) w_entries=%llu r_entries=%llu r_dropped=%llu stuck=%llu stuck_dropped=%llu dumps=%llu pairs=%llu pairs_dropped=%llu\n",
 	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartOverruns, __ATOMIC_RELAXED)),
 	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartFraming, __ATOMIC_RELAXED)),
 	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartBreak, __ATOMIC_RELAXED)),
@@ -876,7 +1082,9 @@ bool CMU50Trace::WriteDump(u8 nReasons, bool bFinal)
 	         static_cast<unsigned long long>(__atomic_load_n(&m_nRDropped, __ATOMIC_RELAXED)),
 	         static_cast<unsigned long long>(__atomic_load_n(&m_nStuckReports, __ATOMIC_RELAXED)),
 	         static_cast<unsigned long long>(__atomic_load_n(&m_nStuckDropped, __ATOMIC_RELAXED)),
-	         static_cast<unsigned long long>(m_nDumpCount));
+	         static_cast<unsigned long long>(m_nDumpCount),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nPairIn, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nPairDropped, __ATOMIC_RELAXED)));
 	if (!WriteLine(sLine))
 		goto fail;
 	{

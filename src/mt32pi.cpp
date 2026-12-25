@@ -698,7 +698,8 @@ void CMT32Pi::UITask()
 	// Drain(), on this core.
 	if (!(m_pLCD || bMisterEnabled || CDiagLog::Get().IsEnabled() ||
 	      COutputCapture::Get().IsEnabled() || CMU50Trace::Get().IsEnabled() ||
-	      CMU50Trace::Get().IsRamDumpEnabled()))
+	      CMU50Trace::Get().IsRamDumpEnabled() ||
+	      CMU50Trace::Get().IsPairsEnabled()))
 	{
 		m_bUITaskDone = true;
 		return;
@@ -750,6 +751,8 @@ void CMT32Pi::UITask()
 				LCDLog(TLCDLogType::Notice, "Trace: 0x3f");
 			else if (TraceOutcome.nReasons & CMU50Trace::ReasonRamDump)
 				LCDLog(TLCDLogType::Notice, "RAM dump saved");
+			else if (TraceOutcome.nReasons & CMU50Trace::ReasonPairs)
+				LCDLog(TLCDLogType::Notice, "Pair log saved");
 			else
 				LCDLog(TLCDLogType::Notice, "Trace saved");
 		}

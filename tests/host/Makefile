@@ -141,7 +141,25 @@ RAMDUMP_ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
 $(BUILD)/ramdump_test: ramdump_test.cpp $(RAMDUMP_ENGINE) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ ramdump_test.cpp $(RAMDUMP_ENGINE)
 
-check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_test
+# MU50 note-on/note-off pair log (src/synth/mu50synth.cpp + the
+# exact shipping src/mu50trace.cpp, no stub): every note-on logs a
+# P ON line with the allocated voice, every note-off a P OFF line
+# with the table lookup's voice and the release outcome, a released
+# voice a P SILENT line, and a note-off with no matching voice a
+# P OFF line with voice_found=-1 and release_issued=0, in
+# pairs-only mode. Needs the MU50 ROMs like ramdump_test. ~25 s
+# (10 s boot lead-in + up to 15 s waiting for the release decay).
+$(BUILD)/pairs_test: pairs_test.cpp $(RAMDUMP_ENGINE) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ pairs_test.cpp $(RAMDUMP_ENGINE)
+
+# MU50 pair-log file output (src/mu50trace.cpp WritePairs + Drain,
+# the exact shipping code): the P lines land in mu50-trace.log in
+# the exact text formats, in pairs-only mode, no ROMs. ~1 s.
+$(BUILD)/pairs_file_test: pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp \
+		stub-capture/fatfs/ff.h stub-capture/config.h stub/circle/serial.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp
+
+check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_test $(BUILD)/pairs_test $(BUILD)/pairs_file_test
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
 	./$(BUILD)/swp00_0277
@@ -153,6 +171,9 @@ check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_te
 	./$(BUILD)/trace_test
 	./$(BUILD)/trace_test --disabled
 	./$(BUILD)/ramdump_test
+	./$(BUILD)/pairs_test
+	./$(BUILD)/pairs_file_test
+	./$(BUILD)/pairs_file_test --disabled
 	./$(BUILD)/reg_scan
 	$(MAKE) render-check
 

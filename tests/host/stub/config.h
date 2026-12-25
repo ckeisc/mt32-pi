@@ -11,5 +11,6 @@ public:
   static CConfig *Get() { static CConfig s; return &s; }
   bool MU50TraceEnabled = false;
   bool MU50RamDumpEnabled = false;
+  bool MU50PairsEnabled = false;
 };
 #endif

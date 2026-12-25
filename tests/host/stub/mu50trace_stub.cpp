@@ -13,7 +13,8 @@
 
 CMU50Trace::CMU50Trace()
 	: m_bEnabled(false),
-	  m_bRamDumpEnabled(false)
+	  m_bRamDumpEnabled(false),
+	  m_bPairsEnabled(false)
 {
 	for (size_t i = 0; i < RamDumpSlots; ++i)
 	{
@@ -35,6 +36,7 @@ void CMU50Trace::LogChunk(size_t) {}
 void CMU50Trace::LogSciDepth(size_t) {}
 void CMU50Trace::LogSciOverrun() {}
 void CMU50Trace::LogStuckVoice(u64, u8, u8, u64, u8) {}
+void CMU50Trace::LogPair(u64, u8, u8, u8, u8, s8, u8, u64) {}
 void CMU50Trace::LogUartError(int) {}
 void CMU50Trace::LogMidiBytes(const u8*, size_t, u8) {}
 bool CMU50Trace::SubmitRamDump(u8, u64, const u8*) { return false; }
@@ -52,4 +54,7 @@ u64 CMU50Trace::GetWEntries() const { return 0; }
 u64 CMU50Trace::GetRamDumps() const { return 0; }
 u64 CMU50Trace::GetRamDumpDropped() const { return 0; }
 u64 CMU50Trace::GetRamDumpWritten() const { return 0; }
+u64 CMU50Trace::GetPairsLogged() const { return 0; }
+u64 CMU50Trace::GetPairsDropped() const { return 0; }
+bool CMU50Trace::GetPairEntry(u64, u8&, u64&, u8&, u8&, u8&, s8&, u8&, u64&) { return false; }
 bool CMU50Trace::GetRamDumpSummary(u64, u8&, u64&, u8&, u8&, u8&, u32&) { return false; }

@@ -211,6 +211,13 @@ CMU50Synth::CMU50Synth(unsigned nSampleRate, float nGain, TMU50Resampler Resampl
 	  m_nRamDumpPeriodicCount(0),
 	  m_bRamDumpSeenNote(false),
 	  m_nRamDumpLastPanicCycle(0),
+	  m_PairPendingOn{},
+	  m_nPairOnIn(0),
+	  m_nPairOnOut(0),
+	  m_PairPendingOff{},
+	  m_nPairOffCount(0),
+	  m_PairAwaitSilence{},
+	  m_nPairDropped(0),
 	  m_nRingDrops(0),
 	  m_nWqFullWaits(0),
 	  m_nBlockWaits(0),
@@ -590,6 +597,13 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					Overlay.nReleaseCycle = 0;
 					Overlay.bReleased = false;
 					Overlay.bStuckReported = false;
+					// Note-on/note-off pair log: this trigger is
+					// the voice allocation for the oldest
+					// unmatched note-on (FIFO order). Also clears
+					// any silence watch on the voice (it is
+					// sounding again).
+					if (CMU50Trace::Get().IsPairsEnabled())
+						PairKeyOn(nCycle, nChan);
 				}
 			}
 			else if (nAddr < 0x800)
@@ -612,6 +626,13 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					Overlay.nReleaseSeq = nWriteSeq;
 					Overlay.nReleaseCycle = nCycle;
 					Overlay.bReleased = true;
+					// Note-on/note-off pair log: a release write
+					// for this voice. Matches the oldest pending
+					// note-off for it (or a -1 lookup whose
+					// (ch,pitch) this voice holds) and watches
+					// the voice for silence.
+					if (CMU50Trace::Get().IsPairsEnabled())
+						PairRelease(nCycle, nChan);
 				}
 				// A write to a register whose status byte the
 				// overlay reports clears that byte's done bit
@@ -1057,6 +1078,22 @@ void CMU50Synth::DrainMidiStage()
 						}
 					}
 				}
+				// Pi-side note-on/note-off pair log ([mu50_pairs]):
+				// track each note's lifecycle. The gate keeps
+				// this to one branch when pairs are off. The
+				// note-on's voice is filled in when the key-on
+				// trigger W write follows (PairKeyOn); the
+				// note-off's table lookup runs here, while the
+				// H8 is idle and the table is stable.
+				if (CMU50Trace::Get().IsPairsEnabled())
+				{
+					const u8 nPairChan = nStatus & 0x0F;
+					const u64 nPairCycle = m_pH8 ? m_pH8->cycles() : 0;
+					if (nType == 0x90 && nData2 > 0)
+						PairNoteOn(nPairChan, nData1, nData2, nPairCycle);
+					else if (nType == 0x80 || (nType == 0x90 && nData2 == 0))
+						PairNoteOff(nPairChan, nData1, nPairCycle);
+				}
 			}
 			QueueMIDIMessageBytes(nStatus, nData1, nData2);
 			CSynthBase::HandleMIDIShortMessage(
@@ -1103,6 +1140,207 @@ void CMU50Synth::TakeRamDump(u8 nReason)
 	if (!m_pH8 || nReason == 0)
 		return;
 	CMU50Trace::Get().SubmitRamDump(nReason, m_pH8->cycles(), m_pH8->GetWorkRAM());
+}
+
+// Note-on/note-off pair log ([mu50_pairs], diagnostic only).
+// Audio thread only; every method is a no-op unless pairs are
+// enabled (the callers gate on IsPairsEnabled(), and LogPair
+// gates again). The voice-table layout is H8TRACE §1 (base
+// 0x207e00, stride 152, channel at +0x78 stored as index+1,
+// pitch at +0x79, flag at +0x7f); the image offset is the H8
+// address minus 0x200000 (GetWorkRAM() returns ram_[]).
+
+s8 CMU50Synth::PairScanVoiceTable(const u8* pRam, u8 nChan, u8 nPitch)
+{
+	// The firmware's note-off scan, replicated (H8TRACE §2):
+	// voices 0->31, flag first, then channel, then pitch; stop
+	// at the first voice whose flag is set AND whose (channel,
+	// pitch) matches. The caller must hold the H8 idle (the RAM
+	// is stable) -- DrainMidiStage (before the step) or
+	// OnH8SwpWrite (inside the step's hook).
+	if (!pRam)
+		return -1;
+	const size_t nBase = 0x7e00;	// 0x207e00 - 0x200000
+	for (unsigned v = 0; v < 32; ++v)
+	{
+		const u8* pRec = pRam + nBase + v * 0x98;
+		if (pRec[0x7f] == 0)
+			continue;
+		if (pRec[0x78] != static_cast<u8>(nChan + 1))
+			continue;
+		if (pRec[0x79] != nPitch)
+			continue;
+		return static_cast<s8>(v);
+	}
+	return -1;
+}
+
+void CMU50Synth::PairNoteOn(u8 nChan, u8 nPitch, u8 nVel, u64 nCycle)
+{
+	// Queue the note-on; the voice is filled in when the key-on
+	// trigger W write follows (PairKeyOn, FIFO order). A full
+	// FIFO drops the oldest pending ON (counted): a burst of
+	// more than 64 note-ons in one window is not expected
+	// (E1M1's densest block is ~20), and the drop keeps the
+	// queue moving instead of wedging the audio thread.
+	if (m_nPairOnIn - m_nPairOnOut >= PairPendingOnCap)
+	{
+		++m_nPairOnOut;	// drop the oldest
+		++m_nPairDropped;
+	}
+	TPairPendingOn& Slot = m_PairPendingOn[m_nPairOnIn % PairPendingOnCap];
+	Slot.nChan = nChan;
+	Slot.nPitch = nPitch;
+	Slot.nVel = nVel;
+	Slot.nCycle = nCycle;
+	++m_nPairOnIn;
+}
+
+void CMU50Synth::PairNoteOff(u8 nChan, u8 nPitch, u64 nCycle)
+{
+	// The table lookup runs here, while the H8 is idle (the note
+	// was queued but not yet read): this is the voice the
+	// firmware's scan will find, unless an earlier message in
+	// this block changes the table first (the scan order is the
+	// same, so the common case is exact). A full list drops the
+	// entry (counted) rather than wedging.
+	if (m_nPairOffCount >= PairPendingOffCap)
+	{
+		++m_nPairDropped;
+		return;
+	}
+	TPairPendingOff& Slot = m_PairPendingOff[m_nPairOffCount];
+	Slot.nChan = nChan;
+	Slot.nPitch = nPitch;
+	Slot.nVoiceFound = m_pH8 ? PairScanVoiceTable(m_pH8->GetWorkRAM(), nChan, nPitch) : -1;
+	Slot.nCycle = nCycle;
+	++m_nPairOffCount;
+}
+
+void CMU50Synth::PairKeyOn(u64 nCycle, unsigned nVoice)
+{
+	// A key-on trigger bit for this voice: it is the allocation
+	// for the oldest unmatched note-on (the firmware processes
+	// MIDI in order). Clear any silence watch on the voice (it
+	// is sounding again). With no pending ON, the key-on has no
+	// matching note-on (drained before pairs were enabled, or a
+	// pending overflow) -- log it as an unmatched key-on
+	// (ch/pitch 255) so it is visible, not silently dropped.
+	m_PairAwaitSilence[nVoice].bActive = false;
+	if (m_nPairOnIn == m_nPairOnOut)
+	{
+		CMU50Trace::Get().LogPair(nCycle, CMU50Trace::PairOn, 255, 255, 0,
+		                          static_cast<s8>(nVoice), 0, 0);
+		return;
+	}
+	const TPairPendingOn& On = m_PairPendingOn[m_nPairOnOut % PairPendingOnCap];
+	CMU50Trace::Get().LogPair(nCycle, CMU50Trace::PairOn, On.nChan, On.nPitch,
+	                          On.nVel, static_cast<s8>(nVoice), 0, 0);
+	++m_nPairOnOut;
+}
+
+void CMU50Synth::PairRelease(u64 nCycle, unsigned nVoice)
+{
+	// A release W write (reg 0x28 bit 7) for this voice: match
+	// the oldest pending note-off for it. A -1 lookup also
+	// matches when this voice's table record holds the OFF's
+	// (ch,pitch) -- the drain-time scan can miss a voice whose
+	// flag was set by an earlier message in the same block, and
+	// the (ch,pitch) persists after release (only the flag is
+	// cleared), so the record identifies the voice. A release
+	// with no pending OFF (panic, or an OFF already emitted) is
+	// not a pair event and is ignored. The matched OFF is
+	// emitted with release_issued=1, and the voice is watched
+	// for silence.
+	for (size_t i = 0; i < m_nPairOffCount; ++i)
+	{
+		TPairPendingOff& Off = m_PairPendingOff[i];
+		bool bMatch = (Off.nVoiceFound == static_cast<s8>(nVoice));
+		if (!bMatch && Off.nVoiceFound == -1 && m_pH8)
+		{
+			const u8* pRam = m_pH8->GetWorkRAM();
+			const u8* pRec = pRam + 0x7e00 + nVoice * 0x98;
+			bMatch = (pRec[0x78] == static_cast<u8>(Off.nChan + 1) &&
+			          pRec[0x79] == Off.nPitch);
+		}
+		if (!bMatch)
+			continue;
+		CMU50Trace::Get().LogPair(Off.nCycle, CMU50Trace::PairOff, Off.nChan,
+		                          Off.nPitch, 0, Off.nVoiceFound, 1, nCycle);
+		TPairAwaitingSilence& Watch = m_PairAwaitSilence[nVoice];
+		Watch.bActive = true;
+		Watch.nChan = Off.nChan;
+		Watch.nPitch = Off.nPitch;
+		Watch.nReleaseCycle = nCycle;
+		// Compact the list (audio thread only; <= 64 entries).
+		for (size_t j = i + 1; j < m_nPairOffCount; ++j)
+			m_PairPendingOff[j - 1] = m_PairPendingOff[j];
+		--m_nPairOffCount;
+		return;
+	}
+}
+
+void CMU50Synth::PairAdvance(u64 nNow)
+{
+	// Post-step, once per block. (a) Emit OFF lines for pending
+	// note-offs whose release window passed with no release
+	// (release_issued=0). (b) Age out pending note-ons whose
+	// key-on never arrived (voice -1). (c) Scan released voices
+	// for silence. The window is PairWindowCycles (50 ms); the
+	// give-up is PairSilentGiveUpCycles (10 s).
+	for (size_t i = 0; i < m_nPairOffCount;)
+	{
+		const TPairPendingOff& Off = m_PairPendingOff[i];
+		if (nNow < Off.nCycle || nNow - Off.nCycle <= PairWindowCycles)
+		{
+			++i;
+			continue;
+		}
+		CMU50Trace::Get().LogPair(Off.nCycle, CMU50Trace::PairOff, Off.nChan,
+		                          Off.nPitch, 0, Off.nVoiceFound, 0, 0);
+		for (size_t j = i + 1; j < m_nPairOffCount; ++j)
+			m_PairPendingOff[j - 1] = m_PairPendingOff[j];
+		--m_nPairOffCount;
+	}
+	while (m_nPairOnIn > m_nPairOnOut)
+	{
+		const TPairPendingOn& On = m_PairPendingOn[m_nPairOnOut % PairPendingOnCap];
+		if (nNow < On.nCycle || nNow - On.nCycle <= PairWindowCycles)
+			break;
+		CMU50Trace::Get().LogPair(On.nCycle, CMU50Trace::PairOn, On.nChan,
+		                          On.nPitch, On.nVel, -1, 0, 0);
+		++m_nPairOnOut;
+	}
+	// Silence scan: the envelope byte is the SWP snapshot's slot
+	// 1, read raw (single byte, single-copy atomic on ARM; one
+	// block stale at most -- the stuck scan reads it the same
+	// way). Silence is DECAY_DONE (mode bits 0xc0) with level >=
+	// 0x800 (level bits >= 0x20): the terminal 0xff state, not
+	// the attack-start 0x3f (mode ATTACK, about to sound).
+	for (unsigned v = 0; v < 32; ++v)
+	{
+		TPairAwaitingSilence& Watch = m_PairAwaitSilence[v];
+		if (!Watch.bActive)
+			continue;
+		const u8 nEnv = m_StateSnapVoice[v][1];
+		if ((nEnv & 0xc0) == 0xc0 && (nEnv & 0x3f) >= 0x20)
+		{
+			CMU50Trace::Get().LogPair(nNow, CMU50Trace::PairSilent,
+			                          Watch.nChan, Watch.nPitch, 0,
+			                          static_cast<s8>(v), 0, 0);
+			Watch.bActive = false;
+		}
+		else if (nNow < Watch.nReleaseCycle ||
+		         nNow - Watch.nReleaseCycle > PairSilentGiveUpCycles)
+		{
+			// Still audible 10 s after the release: give up
+			// the watch (the stuck detector covers it as
+			// reason 0). Clearing also keeps a stale watch
+			// from firing a spurious SILENT in a later song
+			// for the old (ch,pitch).
+			Watch.bActive = false;
+		}
+	}
 }
 
 void CMU50Synth::AdvanceH8(size_t nNativeFrames)
@@ -1306,6 +1544,13 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 			}
 		}
 	}
+	// Note-on/note-off pair log: expire pending ONs/OFFs whose
+	// window passed and scan for released voices that decayed to
+	// silence. Audio thread only; gated by the pairs flag (the
+	// stuck-voice scan above is gated by the trace flag instead --
+	// the two are independent).
+	if (CMU50Trace::Get().IsPairsEnabled() && m_pH8)
+		PairAdvance(m_pH8->cycles());
 }
 
 void CMU50Synth::QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2)
@@ -2148,6 +2393,13 @@ u64 CMU50Synth::GetBlockWaits()
 u64 CMU50Synth::GetStageDrops()
 {
 	return __atomic_load_n(&m_nStageDrops, __ATOMIC_ACQUIRE);
+}
+
+u64 CMU50Synth::GetPairPendingDropped()
+{
+	// Audio thread only (read after Render, never concurrent
+	// with the audio thread in the host test).
+	return m_nPairDropped;
 }
 
 u64 CMU50Synth::GetRenderedEnqueued()
