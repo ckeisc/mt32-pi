@@ -254,7 +254,8 @@ int main(int argc, char** argv)
 		const u8 Bytes[] = { 0x90, 0x40, 0x7f, 0x80, 0x40, 0x00 };
 		Trace.LogMidiBytes(Bytes, sizeof Bytes, 0);
 	}
-	Trace.LogStuckVoice(50000000ULL, 7, 0x1a, 0);
+	Trace.LogStuckVoice(50000000ULL, 7, 0x1a, 0, CMU50Trace::StuckReleased);
+	Trace.LogStuckVoice(60000000ULL, 9, 0x0c, 0, CMU50Trace::StuckOrphaned);
 	SleepSeconds(2.1);
 	{
 		const CMU50Trace::TDrainOutcome Outcome = Trace.Drain(true);
@@ -271,7 +272,8 @@ int main(int argc, char** argv)
 		CHECK(Section.find("# chunks last5: 128 128 128 512 64") != std::string::npos, "DE: chunk last values");
 		CHECK(Section.find("# sci depth: max=100 buckets=1,1,0,1,0,0,0") != std::string::npos, "DE: sci depth histogram");
 		CHECK(Section.find("M 90 40 7f 80 40 00\n") != std::string::npos, "DE: MIDI bytes line");
-		CHECK(Section.find("S 50000000 7 1a 0\n") != std::string::npos, "DE: stuck line");
+		CHECK(Section.find("S 50000000 7 1a 0 0\n") != std::string::npos, "DE: stuck line");
+		CHECK(Section.find("S 60000000 9 0c 0 1\n") != std::string::npos, "DE: orphaned line");
 	}
 
 	// Phase F: the W ring is circular -- 50,000 writes keep exactly

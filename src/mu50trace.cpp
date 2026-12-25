@@ -240,7 +240,8 @@ void CMU50Trace::LogSciOverrun()
 	RequestDump(ReasonOverrun);
 }
 
-void CMU50Trace::LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nReleaseCycle)
+void CMU50Trace::LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nReleaseCycle,
+                               u8 nReason)
 {
 	if (!m_bEnabled)
 		return;
@@ -251,6 +252,7 @@ void CMU50Trace::LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nRelease
 		m_pStuckLog[nIn].nVoice = nVoice;
 		m_pStuckLog[nIn].nEnvelope = nEnvelope;
 		m_pStuckLog[nIn].nReleaseCycle = nReleaseCycle;
+		m_pStuckLog[nIn].nReason = nReason;
 		__atomic_store_n(&m_nStuckIn, nIn + 1, __ATOMIC_RELEASE);
 	}
 	else
@@ -607,16 +609,21 @@ bool CMU50Trace::WriteDump(u8 nReasons, bool bFinal)
 	}
 	{
 		// Stuck-voice reports since the last dump:
-		// S cycle voice envelope release_cycle.
+		// S cycle voice envelope release_cycle reason
+		// (reason 0 = audible after release, 1 = audible, never
+		// released; release_cycle is 0 for reason 1). The reason
+		// is a trailing field: a 4-field reader still parses the
+		// first four fields unchanged.
 		const u64 nStuckIn = __atomic_load_n(&m_nStuckIn, __ATOMIC_ACQUIRE);
 		for (u64 i = m_nStuckDumped; i < nStuckIn; ++i)
 		{
 			const TStuckVoice& S = m_pStuckLog[i];
-			snprintf(sLine, sizeof sLine, "S %llu %u %02x %llu\n",
+			snprintf(sLine, sizeof sLine, "S %llu %u %02x %llu %u\n",
 			         static_cast<unsigned long long>(S.nCycle),
 			         static_cast<unsigned>(S.nVoice),
 			         static_cast<unsigned>(S.nEnvelope),
-			         static_cast<unsigned long long>(S.nReleaseCycle));
+			         static_cast<unsigned long long>(S.nReleaseCycle),
+			         static_cast<unsigned>(S.nReason));
 			if (!WriteLine(sLine))
 				goto fail;
 		}

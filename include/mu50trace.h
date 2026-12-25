@@ -78,8 +78,9 @@
 //
 // Triggers (dump the ring to SD): (i) any UART RX overrun or SCI
 // queue overrun; (ii) any 0x3f envelope read; (iii) a voice still
-// sounding >5 s after its release write (envelope byte still !=
-// 0x3f, 5 s = 50M H8 cycles at 10 MHz). Dumps are rate-limited to
+// sounding >5 s after its release write, or >5 s after key-on with
+// no release write at all (audible envelope level only -- 0xff is a
+// properly silenced voice, not stuck). Dumps are rate-limited to
 // one per 2 s (the counters and the 0x3f log are cumulative and kept
 // whole, so a delayed dump loses nothing but the W window slides);
 // the W ring is swapped on every dump, so each dump covers the
@@ -159,9 +160,24 @@ public:
 	// QueueMIDIMessageBytes): a byte was dropped at the SCI queue.
 	// Also requests a dump (ReasonOverrun).
 	void LogSciOverrun();
-	// A voice is still sounding 5 s after its release write
-	// (AdvanceH8 scan). Also requests a dump (ReasonStuckVoice).
-	void LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nReleaseCycle);
+	// Stuck-voice reasons (S-line field 5; 0 = the original meaning).
+	enum TStuckReason : u8
+	{
+		StuckReleased = 0,	// audible 5 s after its release write
+		StuckOrphaned = 1	// audible 5 s after key-on, never released
+	};
+
+	// A voice is still sounding 5 s after its release write, or 5 s
+	// after key-on with no release write at all (AdvanceH8 scan).
+	// nReason is TStuckReason; nReleaseCycle is 0 for orphaned.
+	// Also requests a dump (ReasonStuckVoice). Audibility is the
+	// envelope level bits only ((env & 0x3f) < 0x20, level < 0x800):
+	// 0xff (DECAY_DONE + max attenuation) is properly silent, not
+	// stuck -- the old scan's `env != 0x3f` test counted every
+	// silenced voice (Dec 25 Pi run: stuck=61, the 16 logged S
+	// entries all 0xff).
+	void LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nReleaseCycle,
+	                   u8 nReason);
 
 	// --- Core-0 producers (CMT32Pi) ---
 	// The serial Read returned a negative error (ReceiveSerialMIDI):
@@ -253,8 +269,9 @@ private:
 	{
 		u64 nCycle;		// H8 cycle of the scan that fired
 		u8 nVoice;
-		u8 nEnvelope;		// snapshot envelope byte (still != 0x3f)
-		u64 nReleaseCycle;	// H8 cycle of the release write
+		u8 nEnvelope;		// snapshot envelope byte (audible level)
+		u64 nReleaseCycle;	// H8 cycle of the release write (0 = orphaned)
+		u8 nReason;		// TStuckReason
 	};
 
 	// W ring: two 1 MiB halves, double-buffered. The producer

@@ -579,6 +579,7 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
 					libmu50::KeyOnStatus(Regs, Overlay.Status);
 					Overlay.nKeyOnSeq = nWriteSeq;
+					Overlay.nKeyOnCycle = nCycle;
 					Overlay.nReleaseSeq = 0;
 					Overlay.nReleaseCycle = 0;
 					Overlay.bReleased = false;
@@ -1124,23 +1125,56 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 			for (int nChan = 0; nChan < 32; ++nChan)
 			{
 				TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
-				if (!Overlay.bReleased || Overlay.bStuckReported)
-					continue;
-				if (nNow < Overlay.nReleaseCycle)
-					continue;
-				if (nNow - Overlay.nReleaseCycle < CMU50Trace::StuckThresholdCycles)
+				if (Overlay.bStuckReported || Overlay.nKeyOnSeq == 0)
 					continue;
 				// Snapshot envelope byte (slot 1), raw read: a
 				// single byte is single-copy atomic on ARM; it may
 				// be one block stale, which is irrelevant against
-				// a 5 s threshold. 0x3f is max attenuation
-				// (silent); anything else is still sounding.
+				// a 5 s threshold. The byte is (mode << 6) |
+				// (level >> 6), level an attenuation (0 = loudest,
+				// 0xfff = silent): 0x3f is the attack-start state
+				// (mode ATTACK, level at max -- silent for now,
+				// about to sound) and 0xff is a voice properly
+				// decayed to silence (mode DECAY_DONE, level at
+				// max). Only the level bits say whether the voice
+				// is audible: level < 0x800 (bits < 0x20) is
+				// sounding. The old `nEnv != 0x3f` test flagged
+				// every properly silenced voice as stuck (the
+				// Dec 25 Pi run's stuck=61 was mostly 0xff).
 				const u8 nEnv = m_StateSnapVoice[nChan][1];
-				if (nEnv != 0x3f)
+				if ((nEnv & 0x3f) >= 0x20)
+					continue;
+				if (Overlay.bReleased)
 				{
+					// Released: still sounding 5 s after the
+					// release write is a hang.
+					if (nNow < Overlay.nReleaseCycle)
+						continue;
+					if (nNow - Overlay.nReleaseCycle < CMU50Trace::StuckThresholdCycles)
+						continue;
 					Overlay.bStuckReported = true;
 					CMU50Trace::Get().LogStuckVoice(nNow, static_cast<u8>(nChan),
-					                                  nEnv, Overlay.nReleaseCycle);
+					                                  nEnv, Overlay.nReleaseCycle,
+					                                  CMU50Trace::StuckReleased);
+				}
+				else
+				{
+					// Never released: keyed on 5 s ago and still
+					// audible -- the release never arrived (a
+					// note-off lost before the firmware, or the
+					// firmware never issued the release write).
+					// The old detector missed these entirely (it
+					// skipped !bReleased). E1M1's longest note
+					// is 0.80 s, so 5 s has a wide margin
+					// against a legitimately held note.
+					if (nNow < Overlay.nKeyOnCycle)
+						continue;
+					if (nNow - Overlay.nKeyOnCycle < CMU50Trace::StuckThresholdCycles)
+						continue;
+					Overlay.bStuckReported = true;
+					CMU50Trace::Get().LogStuckVoice(nNow, static_cast<u8>(nChan),
+					                                  nEnv, 0,
+					                                  CMU50Trace::StuckOrphaned);
 				}
 			}
 		}

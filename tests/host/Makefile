@@ -64,7 +64,8 @@ LIBMU50 := $(ROOT)/external/mu50/src/synth.cpp \
 ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
           $(ROOT)/src/synth/mu50h8.cpp \
           $(LIBMU50) \
-          $(ROOT)/tests/host/stub/ffdir.cpp
+          $(ROOT)/tests/host/stub/ffdir.cpp \
+          $(ROOT)/tests/host/stub/mu50trace_stub.cpp
 
 BUILD := build
 

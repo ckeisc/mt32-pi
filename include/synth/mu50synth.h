@@ -458,6 +458,7 @@ private:
 	struct TVoiceOverlay
 	{
 		u64 nKeyOnSeq = 0; // publish seq of the key-on's block; 0 = none
+		u64 nKeyOnCycle = 0; // H8 cycle of the key-on trigger write; 0 = none
 		u64 nReleaseSeq = 0; // publish seq of the last release write
 		u64 nReleaseCycle = 0; // H8 cycle of the last release write
 		bool bReleased = false; // a release write came after the key-on
