@@ -205,6 +205,12 @@ CMU50Synth::CMU50Synth(unsigned nSampleRate, float nGain, TMU50Resampler Resampl
 	  m_NativeRing{},
 	  m_PublishedBlocks{},
 	  m_MidiStage{},
+	  m_nRamDumpPreReason(0),
+	  m_nRamDumpPostReason(0),
+	  m_nRamDumpLastPeriodicUs(0),
+	  m_nRamDumpPeriodicCount(0),
+	  m_bRamDumpSeenNote(false),
+	  m_nRamDumpLastPanicCycle(0),
 	  m_nRingDrops(0),
 	  m_nWqFullWaits(0),
 	  m_nBlockWaits(0),
@@ -996,6 +1002,61 @@ void CMU50Synth::DrainMidiStage()
 					if (!m_bSustain)
 						m_bSustainedNotes = false;
 				}
+				// Pi-side RAM dump (H8TRACE §7): the (ch-idx 1,
+				// pitch 59) B3 note-on / note-off and the panic
+				// request a work-RAM snapshot. The snapshot itself
+				// is taken in AdvanceH8 (pre/post step), so the
+				// RAM is read while the H8 is idle. Audio thread
+				// only; the trace gate keeps this to one branch
+				// when the ramdump is off.
+				if (CMU50Trace::Get().IsRamDumpEnabled())
+				{
+					const u8 nChan = nStatus & 0x0F;
+					// Any note-on arms the periodic fallback (5 s
+					// after the first note of the song), so a
+					// missed B3 trigger still leaves context
+					// snapshots -- the fallback must not depend
+					// on the B3 trigger it backs up.
+					if (nType == 0x90 && nData2 > 0)
+						m_bRamDumpSeenNote = true;
+					if (nType == 0x90 && nData2 > 0 && nChan == 1 && nData1 == 59)
+					{
+						// Note-on: post-step (the firmware sets
+						// the flag ~220 cycles after the key-on
+						// trigger, inside this block).
+						m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
+						                                       CMU50Trace::RamDumpNoteOn);
+					}
+					else if ((nType == 0x80 || (nType == 0x90 && nData2 == 0)) &&
+					         nChan == 1 && nData1 == 59)
+					{
+						// Note-off: pre-step (flag just before
+						// the scan) AND post-step (flag after
+						// the scan cleared it, if it did).
+						m_nRamDumpPreReason = static_cast<u8>(m_nRamDumpPreReason |
+						                                      CMU50Trace::RamDumpNoteOffPre);
+						m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
+						                                       CMU50Trace::RamDumpNoteOffPost);
+					}
+					else if (nType == 0xB0 && (nData1 == 120 || nData1 == 121 || nData1 == 123))
+					{
+						// Panic: post-step only, throttled to
+						// one per second of H8 cycles (the
+						// player sends it on all 16 channels).
+						// m_nRamDumpLastPanicCycle == 0 means
+						// "no panic yet" (the H8 has run the
+						// boot by the time any MIDI is drained,
+						// so cycles() is never 0 here).
+						const u64 nNow = m_pH8 ? m_pH8->cycles() : 0;
+						if (m_nRamDumpLastPanicCycle == 0 ||
+						    nNow - m_nRamDumpLastPanicCycle >= 10000000ULL)
+						{
+							m_nRamDumpLastPanicCycle = nNow;
+							m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
+							                                       CMU50Trace::RamDumpPanic);
+						}
+					}
+				}
 			}
 			QueueMIDIMessageBytes(nStatus, nData1, nData2);
 			CSynthBase::HandleMIDIShortMessage(
@@ -1005,6 +1066,20 @@ void CMU50Synth::DrainMidiStage()
 		else if (Stage.nKind == 2)
 		{
 			// AllSoundOff: CC 120 + CC 123 on every channel.
+			// Pi-side RAM dump: the panic equivalent -- a
+			// post-step snapshot, same 1 s throttle as the
+			// player's CC panic (see the kind-1 branch).
+			if (CMU50Trace::Get().IsRamDumpEnabled())
+			{
+				const u64 nNow = m_pH8 ? m_pH8->cycles() : 0;
+				if (m_nRamDumpLastPanicCycle == 0 ||
+				    nNow - m_nRamDumpLastPanicCycle >= 10000000ULL)
+				{
+					m_nRamDumpLastPanicCycle = nNow;
+					m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
+					                                       CMU50Trace::RamDumpPanic);
+				}
+			}
 			for (u8 nChannel = 0; nChannel < 16; ++nChannel)
 			{
 				QueueMIDIMessageBytes(static_cast<u8>(0xB0 | nChannel), 120, 0);
@@ -1018,6 +1093,18 @@ void CMU50Synth::DrainMidiStage()
 	}
 }
 
+void CMU50Synth::TakeRamDump(u8 nReason)
+{
+	// Audio thread only, H8 idle (called from AdvanceH8 pre/post
+	// step). The 64 KiB copy is the consistent snapshot; the trace
+	// owns the slot and the Drain (core 1) owns the SD write.
+	// No-op unless the ramdump is enabled (SubmitRamDump gates
+	// on it) or the H8 is gone.
+	if (!m_pH8 || nReason == 0)
+		return;
+	CMU50Trace::Get().SubmitRamDump(nReason, m_pH8->cycles(), m_pH8->GetWorkRAM());
+}
+
 void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 {
 	// Staged MIDI lands before any stepping, even when halted or
@@ -1029,10 +1116,25 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	// SysEx bursts.
 	DrainMidiStage();
 
+	// Pi-side RAM dump, pre-step (H8TRACE §7): a (ch-idx 1, pitch
+	// 59) note-off was queued above but the firmware has not read
+	// it yet -- the flag state just before the note-off scan. The
+	// H8 is idle here (DrainMidiStage only queued bytes), so the
+	// copy is a consistent snapshot.
+	if (m_nRamDumpPreReason != 0)
+	{
+		TakeRamDump(m_nRamDumpPreReason);
+		m_nRamDumpPreReason = 0;
+	}
+
 	if (!m_pH8 || nNativeFrames == 0)
 	{
 		m_nLastAdvanceStartCycle = 0;
 		m_nLastAdvanceCycles      = 0;
+		// No step happened, so there is no distinct post-step
+		// state: drop the post request rather than duplicating
+		// the pre-step snapshot.
+		m_nRamDumpPostReason = 0;
 		return;
 	}
 
@@ -1112,6 +1214,31 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	if (m_bLastPublishOk)
 		WakeSwpCore();
 	__atomic_store_n(&m_nPublishedCycles, m_pH8->cycles(), __ATOMIC_RELEASE);
+	// Pi-side RAM dump, post-step (H8TRACE §7): the firmware has
+	// processed the bytes queued above (a B3 note-on's flag-set,
+	// a B3 note-off's scan, or the panic), so the snapshot is the
+	// flag state after. The periodic fallback (5 s after the first
+	// note-on) is decided here too, so a periodic request set in
+	// this block is taken in this block.
+	if (CMU50Trace::Get().IsRamDumpEnabled() && m_bRamDumpSeenNote &&
+	    m_nRamDumpPeriodicCount < 32)
+	{
+		const u64 nNowUs = CTimer::Get()->GetClockTicks();
+		if (m_nRamDumpLastPeriodicUs == 0)
+			m_nRamDumpLastPeriodicUs = nNowUs;
+		else if (nNowUs - m_nRamDumpLastPeriodicUs >= 5000000ULL)
+		{
+			m_nRamDumpLastPeriodicUs = nNowUs;
+			++m_nRamDumpPeriodicCount;
+			m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
+			                                       CMU50Trace::RamDumpPeriodic);
+		}
+	}
+	if (m_nRamDumpPostReason != 0)
+	{
+		TakeRamDump(m_nRamDumpPostReason);
+		m_nRamDumpPostReason = 0;
+	}
 	// Pi-side trace (HOSTREPRO §5): the H8 SCI queue depth at each
 	// AdvanceH8, and the stuck-voice scan -- a voice still sounding
 	// 5 s after its release write is a hang. Audio thread only; the

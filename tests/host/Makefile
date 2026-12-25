@@ -127,7 +127,21 @@ $(BUILD)/trace_test: trace_test.cpp $(ROOT)/src/mu50trace.cpp \
 		stub-capture/fatfs/ff.h stub-capture/config.h stub/circle/serial.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ trace_test.cpp $(ROOT)/src/mu50trace.cpp
 
-check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test
+# MU50 RAM-dump trigger (src/synth/mu50synth.cpp + the exact shipping
+# src/mu50trace.cpp, no stub): the (ch-idx 1, pitch 59) note-on /
+# note-off / panic requests the right snapshots with the right
+# voice-28 flag values, in ramdump-only mode. Needs the MU50 ROMs
+# like reg_scan. ~5 s.
+RAMDUMP_ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
+          $(ROOT)/src/synth/mu50h8.cpp \
+          $(LIBMU50) \
+          $(ROOT)/tests/host/stub/ffdir.cpp \
+          $(ROOT)/src/mu50trace.cpp
+
+$(BUILD)/ramdump_test: ramdump_test.cpp $(RAMDUMP_ENGINE) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ ramdump_test.cpp $(RAMDUMP_ENGINE)
+
+check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_test
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
 	./$(BUILD)/swp00_0277
@@ -138,6 +152,7 @@ check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test
 	CAPTURE_TEST_DISABLED=1 ./$(BUILD)/capture_test
 	./$(BUILD)/trace_test
 	./$(BUILD)/trace_test --disabled
+	./$(BUILD)/ramdump_test
 	./$(BUILD)/reg_scan
 	$(MAKE) render-check
 

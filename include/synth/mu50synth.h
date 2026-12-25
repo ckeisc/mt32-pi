@@ -246,6 +246,12 @@ private:
 	// thread only, called at each AdvanceH8).
 	void DrainMidiStage();
 
+	// Take one work-RAM snapshot (audio thread, H8 idle): copy the
+	// 64 KiB work RAM into the trace and clear the request. Called
+	// from AdvanceH8 pre-step (before the H8 runs) and post-step
+	// (after it ran). No-op unless the ramdump is enabled.
+	void TakeRamDump(u8 nReason);
+
 	// Queue one short message's bytes into SCI1 RX (Nuked byte-length
 	// rules: 2 bytes for 0xC0/0xD0 channel messages, 3 otherwise;
 	// 2 for 0xF1/0xF3, 3 for 0xF2, 1 for other system messages).
@@ -526,6 +532,28 @@ private:
 		u8 nB2;
 	};
 	mu50spsc::TSpscQueue<TMidiStage, 1024> m_MidiStage;
+	// Pi-side RAM-dump triggers (H8TRACE §7): the (ch-idx 1, pitch
+	// 59) B3 note-on / note-off and the song-end panic request a
+	// snapshot of the H8 work RAM, taken in AdvanceH8. Pre-step:
+	// the note-off is queued but the firmware has not read it (the
+	// flag just before the scan). Post-step: the firmware has
+	// processed the queued bytes (the flag after the scan). Audio
+	// thread only; DrainMidiStage sets them, AdvanceH8 consumes
+	// them. Bitmask of CMU50Trace::RamDump* reason bits.
+	u8 m_nRamDumpPreReason;
+	u8 m_nRamDumpPostReason;
+	// Periodic fallback: a post-step snapshot every 5 s of wall
+	// time after the first note-on, so a missed MIDI trigger still
+	// leaves context snapshots. Capped at 32 per boot so a long
+	// session cannot crowd out the B3 dumps (the trace cap is 128
+	// total).
+	u64 m_nRamDumpLastPeriodicUs;
+	unsigned m_nRamDumpPeriodicCount;
+	bool m_bRamDumpSeenNote;
+	// Panic throttle: the player sends CC120/121/123 on all 16
+	// channels (48 messages); only the first of a burst requests
+	// a snapshot (1 s of H8 cycles between panic requests).
+	u64 m_nRamDumpLastPanicCycle;
 	// Cross-thread counters (M2/M3 diag names): __atomic access
 	// everywhere. Plain u64 fields + builtins, no <atomic>, so this
 	// header stays Circle-compatible. Ring drops must stay 0 and

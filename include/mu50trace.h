@@ -134,8 +134,45 @@ public:
 		ReasonOverrun   = 0x01,	// UART RX error or SCI queue overrun
 		ReasonEnv0x3f   = 0x02,	// a 0x01 envelope read returned 0x3f
 		ReasonStuckVoice = 0x04,	// a voice sounding >5 s after release
-		ReasonAutoStop  = 0x08	// song end + 10 s silence (final dump)
+		ReasonAutoStop  = 0x08,	// song end + 10 s silence (final dump)
+		ReasonRamDump   = 0x10	// a work-RAM dump was written (see below)
 	};
+
+	// H8 work-RAM dump (H8TRACE §7): snapshots of the firmware's
+	// 64 KiB work RAM (H8 0x200000-0x20FFFF) around the (ch-idx 1,
+	// pitch 59) B3 note-on / note-off and the song-end panic, so the
+	// Pi-side voice-table flag (+0x7f) is directly observable.
+	// The synth (audio thread) requests a snapshot at the AdvanceH8
+	// pre/post-step points; the trace copies the RAM into a slot
+	// and Drain (core 1) writes it to SD:/mu50-ramdump_N.bin plus a
+	// one-line summary (voice 28's +0x78/+0x79/+0x7f and the
+	// 32-voice active-flag mask) into mu50-trace.log, so the answer
+	// is readable without parsing the binary. Gated by
+	// [mu50_ramdump] enabled in mt32-pi.cfg; DEFAULT OFF, and
+	// independent of [mu50_trace] (the summary still lands in
+	// mu50-trace.log when the trace itself is off). When disabled,
+	// SubmitRamDump is a no-op and nothing is allocated.
+	//
+	// Trigger reason bits (the summary line's reason field; a
+	// snapshot can carry several, e.g. noteoff-pre + panic):
+	enum TRamDumpReason : u8
+	{
+		RamDumpNoteOn      = 0x01,	// B3 note-on, post-step (flag should be 1)
+		RamDumpNoteOffPre  = 0x02,	// B3 note-off, pre-step (flag just before the scan)
+		RamDumpNoteOffPost = 0x04,	// B3 note-off, post-step (flag after the scan)
+		RamDumpPanic       = 0x08,	// song-end panic / AllSoundOff, post-step
+		RamDumpPeriodic    = 0x10	// 5 s timer after the first note-on, post-step
+	};
+
+	bool IsRamDumpEnabled() const { return m_bRamDumpEnabled; }
+
+	// Audio thread (CMU50Synth::AdvanceH8, H8 idle): copy the 64 KiB
+	// work-RAM image (H8 0x200000 at offset 0) into a free slot.
+	// Returns false when disabled, out of slots, or past the dump
+	// cap (counted in GetRamDumpDropped); never blocks, never any
+	// SD I/O. The slot's voice-28 bytes and flag mask are read from
+	// the image here, at submit time.
+	bool SubmitRamDump(u8 nReason, u64 nCycle, const u8* pRam);
 
 	// Stuck-voice threshold: 5 s of H8 cycles at the 10 MHz H8
 	// clock. The AdvanceH8 scan (mu50synth.cpp) compares a
@@ -236,6 +273,19 @@ public:
 	u64 GetSciOverruns() const;	// H8 SCI queue (4096 B) overruns
 	u64 GetEnv0x3fReads() const;	// 0x3f envelope reads logged
 	u64 GetWEntries() const;	// W writes logged (total)
+	u64 GetRamDumps() const;	// work-RAM dumps submitted
+	u64 GetRamDumpDropped() const;	// dumps dropped (no slot / cap)
+	u64 GetRamDumpWritten() const;	// .bin files written to SD
+	// Test/diagnostic readback: a submitted dump's summary fields
+	// by dump index (0-based, per boot). Returns false when no such
+	// dump was submitted (or the slot was already freed by Drain).
+	// The 64 KiB image is not copied out (it stays in the slot
+	// until Drain frees it). Single-threaded use only: the host
+	// test calls it after Render, never while the audio thread is
+	// submitting or Drain is freeing.
+	bool GetRamDumpSummary(u64 nIndex, u8& nReason, u64& nCycle,
+	                       u8& nV28Chan, u8& nV28Pitch, u8& nV28Flag,
+	                       u32& nFlagMask);
 
 private:
 	CMU50Trace();
@@ -300,8 +350,65 @@ private:
 	bool WriteLine(const char* pLine);	// Drain only, f_write + check
 	bool WriteText(const char* pText, size_t nBytes);	// Drain only
 	void CloseFile();	// Drain only
+	// Open (append) mu50-trace.log if not already open, seeking to
+	// the end; shared by WriteDump and the RAM-dump writer, so both
+	// append to the same file position. Drain only.
+	bool OpenTraceFile();	// Drain only
+	// Write every Ready RAM-dump slot to SD:/mu50-ramdump_N.bin
+	// (N = the dump's per-boot index) plus its summary line into
+	// mu50-trace.log, then free the slot. Drain only, core 1.
+	// Returns false on an SD error (sets m_bFileBroken; the slot
+	// is dropped, not retried). Not rate-limited: the slots hold
+	// the snapshots until this runs, and dumps are infrequent.
+	bool WriteRamDumps();	// Drain only
+
+	// H8 work-RAM dump slot (H8TRACE §7): a 64 KiB snapshot of the
+	// firmware work RAM (H8 0x200000-0x20FFFF, image offset 0) plus
+	// the voice-28 record bytes and the 32-voice active-flag mask,
+	// read from the image at submit time. State: 0 free, 1 filling
+	// (audio thread owns it), 2 ready (Drain owns it). Transitions
+	// under m_RamDumpLock; the 64 KiB copy runs with the slot in
+	// state 1 and no lock held. Drain writes Ready slots in
+	// capture (nIndex) order.
+	struct TRamDumpSlot
+	{
+		u8* pData;
+		u64 nCycle;	// H8 cycle at capture
+		u64 nIndex;	// dump number (0-based, per boot)
+		u8 nReason;	// TRamDumpReason bitmask
+		u8 nV28Chan;	// voice 28 +0x78 at capture
+		u8 nV28Pitch;	// voice 28 +0x79 at capture
+		u8 nV28Flag;	// voice 28 +0x7f at capture
+		u32 nFlagMask;	// bit v set when voice v's +0x7f is 1
+		u8 nState;
+	};
+	static constexpr size_t RamDumpSlots = 8;
+	static constexpr size_t RamDumpBytes = 65536;	// full work RAM
+	static constexpr u64 RamDumpCap = 128;	// max dumps per boot
+	// Voice-table layout in the work-RAM image (H8TRACE §1): table
+	// base H8 0x207e00 = image offset 0x7e00, stride 152, 32 voices;
+	// (channel, pitch) at +0x78/+0x79, active flag at +0x7f.
+	// Voice 28's record is at image offset 0x8ea0.
+	static constexpr size_t RamDumpTableBase = 0x7e00;
+	static constexpr size_t RamDumpVoiceStride = 0x98;
+	static constexpr size_t RamDumpVoiceCount = 32;
+	static constexpr size_t RamDumpChanOff = 0x78;
+	static constexpr size_t RamDumpPitchOff = 0x79;
+	static constexpr size_t RamDumpFlagOff = 0x7f;
+
+	// Write one Ready slot (.bin + summary line). Drain only.
+	// Returns false on an SD error (the caller frees the slot
+	// and sets m_bFileBroken).
+	bool WriteRamDumpSlot(TRamDumpSlot& Slot);	// Drain only
 
 	bool m_bEnabled;
+	bool m_bRamDumpEnabled;
+	TRamDumpSlot m_RamDumpSlots[RamDumpSlots];
+	CSpinLock m_RamDumpLock;	// slot claim / state only, never I/O
+	u64 m_nRamDumpNext;	// next dump index (audio assigns, monotonic)
+	u64 m_nRamDumpSubmitted;	// audio: dumps submitted
+	u64 m_nRamDumpDropped;	// audio: dumps dropped (no slot / cap)
+	u64 m_nRamDumpWritten;	// Drain only: .bin files written
 	FIL m_File;
 	CSpinLock m_Lock;	// FatFs guard: only Drain() touches m_File
 	// __atomic access everywhere (plain fields + builtins, the

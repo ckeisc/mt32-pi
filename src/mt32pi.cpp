@@ -697,7 +697,8 @@ void CMT32Pi::UITask()
 	// capture: its file open/write/close all happen in its
 	// Drain(), on this core.
 	if (!(m_pLCD || bMisterEnabled || CDiagLog::Get().IsEnabled() ||
-	      COutputCapture::Get().IsEnabled() || CMU50Trace::Get().IsEnabled()))
+	      COutputCapture::Get().IsEnabled() || CMU50Trace::Get().IsEnabled() ||
+	      CMU50Trace::Get().IsRamDumpEnabled()))
 	{
 		m_bUITaskDone = true;
 		return;
@@ -747,6 +748,8 @@ void CMT32Pi::UITask()
 				LCDLog(TLCDLogType::Notice, "Trace: stuck");
 			else if (TraceOutcome.nReasons & CMU50Trace::ReasonEnv0x3f)
 				LCDLog(TLCDLogType::Notice, "Trace: 0x3f");
+			else if (TraceOutcome.nReasons & CMU50Trace::ReasonRamDump)
+				LCDLog(TLCDLogType::Notice, "RAM dump saved");
 			else
 				LCDLog(TLCDLogType::Notice, "Trace saved");
 		}

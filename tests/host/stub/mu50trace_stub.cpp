@@ -12,8 +12,14 @@
 #include "mu50trace.h"
 
 CMU50Trace::CMU50Trace()
-	: m_bEnabled(false)
+	: m_bEnabled(false),
+	  m_bRamDumpEnabled(false)
 {
+	for (size_t i = 0; i < RamDumpSlots; ++i)
+	{
+		m_RamDumpSlots[i].pData = nullptr;
+		m_RamDumpSlots[i].nState = 0;
+	}
 }
 
 CMU50Trace& CMU50Trace::Get()
@@ -31,6 +37,7 @@ void CMU50Trace::LogSciOverrun() {}
 void CMU50Trace::LogStuckVoice(u64, u8, u8, u64, u8) {}
 void CMU50Trace::LogUartError(int) {}
 void CMU50Trace::LogMidiBytes(const u8*, size_t, u8) {}
+bool CMU50Trace::SubmitRamDump(u8, u64, const u8*) { return false; }
 void CMU50Trace::NoteActivity() {}
 void CMU50Trace::RequestDump(u8) {}
 void CMU50Trace::RequestStop() {}
@@ -42,3 +49,7 @@ u64 CMU50Trace::GetUartOverruns() const { return 0; }
 u64 CMU50Trace::GetSciOverruns() const { return 0; }
 u64 CMU50Trace::GetEnv0x3fReads() const { return 0; }
 u64 CMU50Trace::GetWEntries() const { return 0; }
+u64 CMU50Trace::GetRamDumps() const { return 0; }
+u64 CMU50Trace::GetRamDumpDropped() const { return 0; }
+u64 CMU50Trace::GetRamDumpWritten() const { return 0; }
+bool CMU50Trace::GetRamDumpSummary(u64, u8&, u64&, u8&, u8&, u8&, u32&) { return false; }

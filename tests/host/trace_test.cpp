@@ -69,6 +69,30 @@ static std::string LogPath()
 	return g_TmpDir + "/mu50-trace.log";
 }
 
+static std::string BinPath(unsigned nIndex)
+{
+	return g_TmpDir + "/mu50-ramdump_" + std::to_string(nIndex) + ".bin";
+}
+
+static std::string ReadBin(const std::string& Path)
+{
+	std::string Data;
+	FILE* f = std::fopen(Path.c_str(), "rb");
+	if (!f)
+		return Data;
+	std::fseek(f, 0, SEEK_END);
+	const long nSize = std::ftell(f);
+	std::fseek(f, 0, SEEK_SET);
+	Data.resize(static_cast<size_t>(nSize));
+	if (nSize > 0)
+	{
+		const size_t nRead = std::fread(&Data[0], 1, Data.size(), f);
+		(void) nRead;
+	}
+	std::fclose(f);
+	return Data;
+}
+
 static bool FileExists()
 {
 	FILE* f = std::fopen(LogPath().c_str(), "rb");
@@ -168,12 +192,17 @@ int main(int argc, char** argv)
 	if (bDisabled)
 	{
 		pConfig->MU50TraceEnabled = false;
+		pConfig->MU50RamDumpEnabled = false;
 		Trace.Initialize();
 		CHECK(!Trace.IsEnabled(), "disabled: IsEnabled");
+		CHECK(!Trace.IsRamDumpEnabled(), "disabled: IsRamDumpEnabled");
 		Trace.LogSwpWrite(1000, 0x0b, 0x01, 1);
 		Trace.LogEnvRead(2000, 3, 0x3f, 10, 11, 0, false, 1);
 		Trace.LogUartError(-2);
 		Trace.NoteActivity();
+		static const u8 s_Ram[65536] = { 0 };
+		CHECK(!Trace.SubmitRamDump(CMU50Trace::RamDumpNoteOn, 1000, s_Ram),
+		      "disabled: ramdump submit");
 		const CMU50Trace::TDrainOutcome Outcome = Trace.Drain(true);
 		CHECK(Outcome.Event == CMU50Trace::TDrainEvent::None, "disabled: drain event");
 		CHECK(!FileExists(), "disabled: file created");
@@ -183,8 +212,10 @@ int main(int argc, char** argv)
 	}
 
 	pConfig->MU50TraceEnabled = true;
+	pConfig->MU50RamDumpEnabled = true;
 	Trace.Initialize();
 	CHECK(Trace.IsEnabled(), "enabled: IsEnabled");
+	CHECK(Trace.IsRamDumpEnabled(), "enabled: IsRamDumpEnabled");
 
 	// Phase A: no file before activity.
 	{
@@ -345,6 +376,61 @@ int main(int argc, char** argv)
 		CHECK((Outcome.nReasons & CMU50Trace::ReasonAutoStop) != 0, "I: reason autostop");
 		const std::string Section = LastSection(ReadFile());
 		CHECK(Section.find(" final ") != std::string::npos, "I: final marker");
+	}
+
+	// Phase J: RAM dumps -- a 64 KiB work-RAM image lands as
+	// mu50-ramdump_N.bin, with a D summary line (voice 28's
+	// +0x78/+0x79/+0x7f and the 32-voice active-flag mask) in the
+	// trace log. Slots cap at 8: the 9th submit without a drain is
+	// dropped. (NoteActivity first: without it the 10 s auto-stop
+	// from phase I would fire and close the file as a final dump.)
+	{
+		static u8 s_Ram[65536];
+		std::memset(s_Ram, 0, sizeof s_Ram);
+		s_Ram[0] = 0xa5;
+		s_Ram[65535] = 0x5a;
+		// Voice 28 record (image offset 0x8ea0): ch=2, pitch=59, flag=1.
+		s_Ram[0x8ea0 + 0x78] = 2;
+		s_Ram[0x8ea0 + 0x79] = 59;
+		s_Ram[0x8ea0 + 0x7f] = 1;
+		// Voice 5 flag=1 (image offset 0x7e00 + 5*0x98 + 0x7f).
+		s_Ram[0x7e00 + 5 * 0x98 + 0x7f] = 1;
+		CHECK(Trace.SubmitRamDump(CMU50Trace::RamDumpNoteOffPre, 1055131980ULL, s_Ram),
+		      "J: submit 1");
+		for (int i = 0; i < 7; ++i)
+			CHECK(Trace.SubmitRamDump(CMU50Trace::RamDumpNoteOn, 1000ULL + i, s_Ram),
+			      "J: submit fill");
+		CHECK(!Trace.SubmitRamDump(CMU50Trace::RamDumpNoteOn, 9999, s_Ram),
+		      "J: 9th dropped");
+		CHECK(Trace.GetRamDumpDropped() == 1, "J: dropped counter");
+		CHECK(Trace.GetRamDumps() == 8, "J: submitted counter");
+		Trace.NoteActivity();
+		const CMU50Trace::TDrainOutcome Outcome = Trace.Drain(true);
+		CHECK(Outcome.Event == CMU50Trace::TDrainEvent::Dumped, "J: dump event");
+		CHECK((Outcome.nReasons & CMU50Trace::ReasonRamDump) != 0, "J: reason ramdump");
+		CHECK(Trace.GetRamDumpWritten() == 8, "J: written counter");
+		for (int i = 0; i < 8; ++i)
+		{
+			const std::string Bin = ReadBin(BinPath(static_cast<unsigned>(i)));
+			CHECK(Bin.size() == 65536, "J: bin size %d (got %zu)", i, Bin.size());
+			if (Bin.size() == 65536)
+			{
+				CHECK(static_cast<u8>(Bin[0]) == 0xa5, "J: bin %d first byte", i);
+				CHECK(static_cast<u8>(Bin[65535]) == 0x5a, "J: bin %d last byte", i);
+				CHECK(static_cast<u8>(Bin[0x8ea0 + 0x78]) == 2, "J: bin %d v28 ch", i);
+				CHECK(static_cast<u8>(Bin[0x8ea0 + 0x79]) == 59, "J: bin %d v28 pitch", i);
+				CHECK(static_cast<u8>(Bin[0x8ea0 + 0x7f]) == 1, "J: bin %d v28 flag", i);
+				CHECK(static_cast<u8>(Bin[0x7e00 + 5 * 0x98 + 0x7f]) == 1,
+				      "J: bin %d voice 5 flag", i);
+			}
+		}
+		const std::string Log = ReadFile();
+		CHECK(Log.find("D 0 noteoff-pre cycle=1055131980 v28ch=2 v28pitch=59 v28flag=1 active=0x10000020 file=mu50-ramdump_0.bin\n") != std::string::npos,
+		      "J: D line 0");
+		CHECK(Log.find("D 7 noteon cycle=1006 v28ch=2 v28pitch=59 v28flag=1 active=0x10000020 file=mu50-ramdump_7.bin\n") != std::string::npos,
+		      "J: D line 7");
+		CHECK(CountOccurrences(Log, "D ") >= 8, "J: D lines (got %zu)",
+		      CountOccurrences(Log, "D "));
 	}
 
 	std::fprintf(stderr, g_nFailures == 0 ? "trace_test: PASS\n" : "trace_test: FAIL\n");

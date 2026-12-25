@@ -30,6 +30,11 @@
 
 CMU50Trace::CMU50Trace()
 :	m_bEnabled(false),
+	m_bRamDumpEnabled(false),
+	m_nRamDumpNext(0),
+	m_nRamDumpSubmitted(0),
+	m_nRamDumpDropped(0),
+	m_nRamDumpWritten(0),
 	m_nLastActivityUs(0),
 	m_nLastDumpUs(0),
 	m_nDumpCount(0),
@@ -72,6 +77,18 @@ CMU50Trace::CMU50Trace()
 {
 	m_pWRing[0] = nullptr;
 	m_pWRing[1] = nullptr;
+	for (size_t i = 0; i < RamDumpSlots; ++i)
+	{
+		m_RamDumpSlots[i].pData = nullptr;
+		m_RamDumpSlots[i].nCycle = 0;
+		m_RamDumpSlots[i].nIndex = 0;
+		m_RamDumpSlots[i].nReason = 0;
+		m_RamDumpSlots[i].nV28Chan = 0;
+		m_RamDumpSlots[i].nV28Pitch = 0;
+		m_RamDumpSlots[i].nV28Flag = 0;
+		m_RamDumpSlots[i].nFlagMask = 0;
+		m_RamDumpSlots[i].nState = 0;
+	}
 	for (size_t i = 0; i < ChunkBuckets; ++i)
 		m_nChunkBuckets[i] = 0;
 	for (size_t i = 0; i < SciBuckets; ++i)
@@ -89,10 +106,41 @@ CMU50Trace& CMU50Trace::Get()
 void CMU50Trace::Initialize()
 {
 	CConfig* pConfig = CConfig::Get();
+	// RAM dump first: it is independent of the trace rings (it has
+	// its own slots, its own .bin files, and its summary lines go
+	// into mu50-trace.log even when the trace itself is off).
+	m_bRamDumpEnabled = pConfig->MU50RamDumpEnabled;
+	if (m_bRamDumpEnabled)
+	{
+		bool bOk = true;
+		for (size_t i = 0; i < RamDumpSlots; ++i)
+		{
+			m_RamDumpSlots[i].pData = new u8[RamDumpBytes];
+			m_RamDumpSlots[i].nState = 0;
+			if (!m_RamDumpSlots[i].pData)
+				bOk = false;
+		}
+		if (!bOk)
+		{
+			// Out of heap (should not happen: 8 x 64 KiB of a
+			// ~470 MiB heap): disable rather than run with
+			// partial slots.
+			CDiagLog::Get().LogLine("mu50 ramdump allocation failed");
+			m_bRamDumpEnabled = false;
+		}
+		else
+		{
+			CDiagLog::Get().LogLine("mu50 ramdump enabled slots=%u bytes=%u",
+			                        static_cast<unsigned>(RamDumpSlots),
+			                        static_cast<unsigned>(RamDumpBytes));
+		}
+	}
 	if (!pConfig->MU50TraceEnabled)
 	{
-		// Disabled (the default): allocate nothing, every method
-		// is a no-op, the hooks cost one branch each.
+		// Trace disabled (the default): the rings are not
+		// allocated and every Log* method is a no-op. The ramdump
+		// (if enabled above) still works: its Drain phase runs
+		// independently of the trace sections.
 		return;
 	}
 	m_bEnabled = true;
@@ -320,7 +368,10 @@ void CMU50Trace::LogMidiBytes(const u8* pData, size_t nBytes, u8 nSource)
 
 void CMU50Trace::NoteActivity()
 {
-	if (!m_bEnabled)
+	// The activity timestamp drives the 10 s auto-stop for the
+	// trace AND the ramdump (a ramdump-only session still needs
+	// its final close), so either feature keeps it fresh.
+	if (!m_bEnabled && !m_bRamDumpEnabled)
 		return;
 	__atomic_store_n(&m_nLastActivityUs, CTimer::Get()->GetClockTicks(), __ATOMIC_RELAXED);
 }
@@ -334,15 +385,88 @@ void CMU50Trace::RequestDump(u8 nReasons)
 
 void CMU50Trace::RequestStop()
 {
-	if (!m_bEnabled)
+	// Either feature may be the reason a session exists; the
+	// stop request finalizes both (the trace file and any pending
+	// RAM dumps).
+	if (!m_bEnabled && !m_bRamDumpEnabled)
 		return;
 	__atomic_store_n(&m_bStopRequested, true, __ATOMIC_RELEASE);
+}
+
+// H8 work-RAM dump (H8TRACE §7). Audio thread only; the H8 is idle
+// at the AdvanceH8 pre/post-step points, so the 64 KiB copy is a
+// consistent snapshot (the SWP thread never touches H8 RAM).
+bool CMU50Trace::SubmitRamDump(u8 nReason, u64 nCycle, const u8* pRam)
+{
+	if (!m_bRamDumpEnabled || !pRam || nReason == 0)
+		return false;
+	if (__atomic_load_n(&m_nRamDumpSubmitted, __ATOMIC_RELAXED) >= RamDumpCap)
+	{
+		__atomic_add_fetch(&m_nRamDumpDropped, 1, __ATOMIC_RELAXED);
+		return false;
+	}
+	// Claim a free slot (the lock covers the claim only).
+	int nSlot = -1;
+	m_RamDumpLock.Acquire();
+	for (size_t i = 0; i < RamDumpSlots; ++i)
+	{
+		if (m_RamDumpSlots[i].nState == 0)
+		{
+			m_RamDumpSlots[i].nState = 1;
+			nSlot = static_cast<int>(i);
+			break;
+		}
+	}
+	m_RamDumpLock.Release();
+	if (nSlot < 0)
+	{
+		__atomic_add_fetch(&m_nRamDumpDropped, 1, __ATOMIC_RELAXED);
+		return false;
+	}
+	TRamDumpSlot& Slot = m_RamDumpSlots[nSlot];
+	// The copy runs with the slot in state 1 and no lock held
+	// (Drain skips state-1 slots); ~10-20 us on the audio thread,
+	// only on trigger (a few dozen times per song).
+	memcpy(Slot.pData, pRam, RamDumpBytes);
+	// Voice-28 record + the 32-voice active-flag mask, read from
+	// the image here so the summary line needs no second parse.
+	// Voice v's record is at RamDumpTableBase + v * stride.
+	const size_t nV28 = RamDumpTableBase + 28 * RamDumpVoiceStride;
+	Slot.nV28Chan = Slot.pData[nV28 + RamDumpChanOff];
+	Slot.nV28Pitch = Slot.pData[nV28 + RamDumpPitchOff];
+	Slot.nV28Flag = Slot.pData[nV28 + RamDumpFlagOff];
+	u32 nMask = 0;
+	for (size_t v = 0; v < RamDumpVoiceCount; ++v)
+	{
+		if (Slot.pData[RamDumpTableBase + v * RamDumpVoiceStride + RamDumpFlagOff] != 0)
+			nMask |= (1u << v);
+	}
+	Slot.nFlagMask = nMask;
+	Slot.nCycle = nCycle;
+	Slot.nReason = nReason;
+	Slot.nIndex = __atomic_add_fetch(&m_nRamDumpNext, 1, __ATOMIC_RELAXED) - 1;
+	__atomic_add_fetch(&m_nRamDumpSubmitted, 1, __ATOMIC_RELAXED);
+	// Mark the session active (the Drain auto-stop reads it) and
+	// publish the slot (RELEASE store of the state under the lock:
+	// Drain only reads state-2 slots, so it only ever sees a
+	// fully-copied image).
+	if (!__atomic_load_n(&m_bSessionActive, __ATOMIC_RELAXED))
+		__atomic_store_n(&m_bSessionActive, true, __ATOMIC_RELEASE);
+	m_RamDumpLock.Acquire();
+	Slot.nState = 2;
+	m_RamDumpLock.Release();
+	// Also request a trace dump when the trace is on: the W ring
+	// around the snapshot is the context the RAM image alone lacks
+	// (RequestDump is a no-op when the trace is off, and the
+	// ramdump phase in Drain does not depend on it).
+	RequestDump(ReasonRamDump);
+	return true;
 }
 
 CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
 {
 	TDrainOutcome Outcome{ TDrainEvent::None, 0 };
-	if (!m_bEnabled)
+	if (!m_bEnabled && !m_bRamDumpEnabled)
 		return Outcome;
 	const u64 nNowUs = CTimer::Get()->GetClockTicks();
 	const bool bActive = __atomic_load_n(&m_bSessionActive, __ATOMIC_ACQUIRE);
@@ -353,6 +477,57 @@ CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
 	// bypasses the 2 s dump cooldown: it is the last evidence.
 	const bool bFinal = bActive &&
 		(bStopReq || (bQuiescent && (nNowUs - nLastAct >= AutoStopTimeoutUs)));
+	// The two features can both write in one call (a RAM dump and a
+	// trace section); the outcome merges them, with a failure
+	// winning over a dump (the LCD reports the failure).
+	bool bDumped = false;
+	bool bFailed = false;
+	u8 nReasonsOut = 0;
+	auto Finish = [&]() -> TDrainOutcome
+	{
+		if (bFailed)
+			Outcome.Event = TDrainEvent::Failed;
+		else if (bDumped)
+		{
+			Outcome.Event = TDrainEvent::Dumped;
+			Outcome.nReasons = nReasonsOut;
+		}
+		return Outcome;
+	};
+	// RAM dumps first (core 1): Ready slots -> SD:/mu50-ramdump_N.bin
+	// + summary line each in mu50-trace.log. Not rate-limited (the
+	// slots hold the snapshots until this runs, and dumps are
+	// infrequent). Runs even when the trace itself is off.
+	if (m_bRamDumpEnabled && !m_bFileBroken)
+	{
+		const bool bWrote = WriteRamDumps();
+		if (bWrote)
+		{
+			bDumped = true;
+			nReasonsOut = static_cast<u8>(nReasonsOut | ReasonRamDump);
+		}
+		if (m_bFileBroken)
+		{
+			// WriteRamDumps sets it on an SD error (a dump may
+			// still have landed first; the failure wins).
+			bFailed = true;
+		}
+		// No Ready slots is not a failure: nothing to do.
+	}
+	if (!m_bEnabled)
+	{
+		// Ramdump-only mode: no trace sections. Finalize (close
+		// the trace file the summaries went into) on auto-stop /
+		// stop request, and reset for the next session.
+		if (bFinal)
+		{
+			CloseFile();
+			__atomic_store_n(&m_bStopRequested, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&m_bSessionActive, false, __ATOMIC_RELEASE);
+			m_nLastDumpUs = 0;
+		}
+		return Finish();
+	}
 	u8 nPending = __atomic_load_n(&m_nPendingReasons, __ATOMIC_RELAXED);
 	if (bFinal)
 	{
@@ -364,7 +539,7 @@ CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
 			__atomic_store_n(&m_bSessionActive, false, __ATOMIC_RELEASE);
 			m_bFileBroken = false;
 			m_nLastDumpUs = 0;
-			return Outcome;
+			return Finish();
 		}
 		const u8 nReasons = static_cast<u8>(nPending | ReasonAutoStop);
 		// Clear only the bits that were pending when read: a
@@ -372,39 +547,41 @@ CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
 		__atomic_fetch_and(&m_nPendingReasons, static_cast<u8>(~nPending), __ATOMIC_RELAXED);
 		if (WriteDump(nReasons, true))
 		{
-			Outcome.Event = TDrainEvent::Dumped;
-			Outcome.nReasons = nReasons;
+			bDumped = true;
+			nReasonsOut = static_cast<u8>(nReasonsOut | nReasons);
 		}
 		else
 		{
-			Outcome.Event = TDrainEvent::Failed;
+			bFailed = true;
 			m_bFileBroken = true;
 		}
 		__atomic_store_n(&m_bStopRequested, false, __ATOMIC_RELEASE);
 		__atomic_store_n(&m_bSessionActive, false, __ATOMIC_RELEASE);
 		m_nLastDumpUs = 0;
-		return Outcome;
+		return Finish();
 	}
 	if (nPending == 0 || m_bFileBroken)
-		return Outcome;
+		return Finish();
 	// Rate-limit: one dump per 2 s (the first dump is immediate).
 	// The counters and the 0x3f log are cumulative and kept whole,
 	// so a delayed dump loses nothing but the W window slides.
+	// (The RAM dumps above are not rate-limited: their slots hold
+	// the snapshots, so a delayed write loses nothing either.)
 	if (m_nDumpCount > 0 && (nNowUs - m_nLastDumpUs < DumpCooldownUs))
-		return Outcome;
+		return Finish();
 	__atomic_fetch_and(&m_nPendingReasons, static_cast<u8>(~nPending), __ATOMIC_RELAXED);
 	if (WriteDump(nPending, false))
 	{
 		m_nLastDumpUs = nNowUs;
-		Outcome.Event = TDrainEvent::Dumped;
-		Outcome.nReasons = nPending;
+		bDumped = true;
+		nReasonsOut = static_cast<u8>(nReasonsOut | nPending);
 	}
 	else
 	{
-		Outcome.Event = TDrainEvent::Failed;
+		bFailed = true;
 		m_bFileBroken = true;
 	}
-	return Outcome;
+	return Finish();
 }
 
 bool CMU50Trace::WriteLine(const char* pLine)
@@ -432,27 +609,216 @@ void CMU50Trace::CloseFile()
 	}
 }
 
+bool CMU50Trace::OpenTraceFile()
+{
+	if (m_bFileOpen)
+		return true;
+	if (f_open(&m_File, "SD:/mu50-trace.log", FA_WRITE | FA_OPEN_ALWAYS) != FR_OK)
+	{
+		CDiagLog::Get().LogLine("mu50 trace open failed");
+		return false;
+	}
+	if (f_lseek(&m_File, f_size(&m_File)) != FR_OK)
+	{
+		CDiagLog::Get().LogLine("mu50 trace seek failed");
+		CloseFile();
+		return false;
+	}
+	m_bFileOpen = true;
+	return true;
+}
+
+// RAM-dump trigger reason names (the summary line's reason field;
+// '+'-joined, same shape as the dump-section header).
+static void FormatRamDumpReason(u8 nReason, char* pBuf, size_t nSize)
+{
+	pBuf[0] = '\0';
+	if (nReason & CMU50Trace::RamDumpNoteOn)
+		strcat(pBuf, "noteon+");
+	if (nReason & CMU50Trace::RamDumpNoteOffPre)
+		strcat(pBuf, "noteoff-pre+");
+	if (nReason & CMU50Trace::RamDumpNoteOffPost)
+		strcat(pBuf, "noteoff-post+");
+	if (nReason & CMU50Trace::RamDumpPanic)
+		strcat(pBuf, "panic+");
+	if (nReason & CMU50Trace::RamDumpPeriodic)
+		strcat(pBuf, "periodic+");
+	const size_t nLen = strlen(pBuf);
+	if (nLen > 0)
+		pBuf[nLen - 1] = '\0';	// drop the trailing '+'
+	else
+	{
+		strncpy(pBuf, "none", nSize - 1);
+		pBuf[nSize - 1] = '\0';
+	}
+}
+
+bool CMU50Trace::WriteRamDumps()
+{
+	// Drain only, core 1. Write every Ready slot, lowest capture
+	// index first (the audio thread claims the first Free slot, so
+	// Ready slots can arrive out of order; the files are numbered
+	// in capture order). Returns true if at least one dump was
+	// written. On an SD error the failing slot is dropped, further
+	// dumps are skipped this session (m_bFileBroken, reset on the
+	// final dump like the trace file), and false is returned only
+	// when nothing was written at all -- a partial write still
+	// counts as dumped, and the caller also sees m_bFileBroken.
+	bool bAny = false;
+	for (;;)
+	{
+		int nSlot = -1;
+		u64 nBest = ~0ULL;
+		m_RamDumpLock.Acquire();
+		for (size_t i = 0; i < RamDumpSlots; ++i)
+		{
+			if (m_RamDumpSlots[i].nState == 2 && m_RamDumpSlots[i].nIndex < nBest)
+			{
+				nBest = m_RamDumpSlots[i].nIndex;
+				nSlot = static_cast<int>(i);
+			}
+		}
+		m_RamDumpLock.Release();
+		if (nSlot < 0)
+			break;
+		TRamDumpSlot& Slot = m_RamDumpSlots[nSlot];
+		if (!WriteRamDumpSlot(Slot))
+		{
+			// SD error: drop this slot, stop this session.
+			m_RamDumpLock.Acquire();
+			Slot.nState = 0;
+			m_RamDumpLock.Release();
+			m_bFileBroken = true;
+			break;
+		}
+		++m_nRamDumpWritten;
+		bAny = true;
+		// Free the slot (Drain only under the lock; the audio
+		// thread only claims state-0 slots, so this cannot race
+		// a fill).
+		m_RamDumpLock.Acquire();
+		Slot.nState = 0;
+		m_RamDumpLock.Release();
+	}
+	return bAny;
+}
+
+bool CMU50Trace::WriteRamDumpSlot(TRamDumpSlot& Slot)
+{
+	// Drain only, core 1. The .bin is a separate file from the
+	// trace log (a local FIL, not m_File); the summary line goes
+	// into mu50-trace.log via the shared open helper, so both
+	// features append to the same file position.
+	char sName[32];
+	snprintf(sName, sizeof sName, "SD:/mu50-ramdump_%llu.bin",
+	         static_cast<unsigned long long>(Slot.nIndex));
+	FIL BinFile;
+	if (f_open(&BinFile, sName, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK)
+	{
+		CDiagLog::Get().LogLine("mu50 ramdump open failed");
+		return false;
+	}
+	UINT nWritten = 0;
+	if (f_write(&BinFile, Slot.pData, RamDumpBytes, &nWritten) != FR_OK ||
+	    nWritten != RamDumpBytes)
+	{
+		f_close(&BinFile);
+		CDiagLog::Get().LogLine("mu50 ramdump write failed");
+		return false;
+	}
+	if (f_sync(&BinFile) != FR_OK)
+	{
+		f_close(&BinFile);
+		CDiagLog::Get().LogLine("mu50 ramdump sync failed");
+		return false;
+	}
+	f_close(&BinFile);
+	// Summary line (the readable answer: voice 28's record and
+	// the 32-voice active-flag mask, so the flag question needs
+	// no binary parse). f_sync after the line: each dump is
+	// durable even if the Pi loses power before the final close.
+	if (!OpenTraceFile())
+		return false;
+	char sReasons[64];
+	FormatRamDumpReason(Slot.nReason, sReasons, sizeof sReasons);
+	char sLine[256];
+	snprintf(sLine, sizeof sLine,
+	         "D %llu %s cycle=%llu v28ch=%u v28pitch=%u v28flag=%u active=0x%08x file=mu50-ramdump_%llu.bin\n",
+	         static_cast<unsigned long long>(Slot.nIndex),
+	         sReasons,
+	         static_cast<unsigned long long>(Slot.nCycle),
+	         static_cast<unsigned>(Slot.nV28Chan),
+	         static_cast<unsigned>(Slot.nV28Pitch),
+	         static_cast<unsigned>(Slot.nV28Flag),
+	         static_cast<unsigned>(Slot.nFlagMask),
+	         static_cast<unsigned long long>(Slot.nIndex));
+	if (!WriteLine(sLine))
+	{
+		CDiagLog::Get().LogLine("mu50 ramdump summary failed");
+		return false;
+	}
+	if (f_sync(&m_File) != FR_OK)
+	{
+		CDiagLog::Get().LogLine("mu50 ramdump log sync failed");
+		return false;
+	}
+	return true;
+}
+
+u64 CMU50Trace::GetRamDumps() const
+{
+	return __atomic_load_n(&m_nRamDumpSubmitted, __ATOMIC_RELAXED);
+}
+
+u64 CMU50Trace::GetRamDumpDropped() const
+{
+	return __atomic_load_n(&m_nRamDumpDropped, __ATOMIC_RELAXED);
+}
+
+u64 CMU50Trace::GetRamDumpWritten() const
+{
+	return __atomic_load_n(&m_nRamDumpWritten, __ATOMIC_RELAXED);
+}
+
+bool CMU50Trace::GetRamDumpSummary(u64 nIndex, u8& nReason, u64& nCycle,
+                                   u8& nV28Chan, u8& nV28Pitch, u8& nV28Flag,
+                                   u32& nFlagMask)
+{
+	if (!m_bRamDumpEnabled)
+		return false;
+	// Only state-2 (ready) slots: their metadata was written
+	// before the state transition, so a ready slot is fully
+	// submitted. A state-1 (filling) slot's metadata is not set
+	// yet; a freed slot's index is stale.
+	m_RamDumpLock.Acquire();
+	for (size_t i = 0; i < RamDumpSlots; ++i)
+	{
+		const TRamDumpSlot& Slot = m_RamDumpSlots[i];
+		if (Slot.nState == 2 && Slot.nIndex == nIndex)
+		{
+			nReason = Slot.nReason;
+			nCycle = Slot.nCycle;
+			nV28Chan = Slot.nV28Chan;
+			nV28Pitch = Slot.nV28Pitch;
+			nV28Flag = Slot.nV28Flag;
+			nFlagMask = Slot.nFlagMask;
+			m_RamDumpLock.Release();
+			return true;
+		}
+	}
+	m_RamDumpLock.Release();
+	return false;
+}
+
 bool CMU50Trace::WriteDump(u8 nReasons, bool bFinal)
 {
 	// Open (append) on the first dump of the boot: FA_OPEN_ALWAYS
 	// creates the file, or opens the existing one; f_lseek to the
 	// end keeps earlier boots' dumps. The file stays open until the
-	// final dump, f_sync per section.
-	if (!m_bFileOpen)
-	{
-		if (f_open(&m_File, "SD:/mu50-trace.log", FA_WRITE | FA_OPEN_ALWAYS) != FR_OK)
-		{
-			CDiagLog::Get().LogLine("mu50 trace open failed");
-			return false;
-		}
-		if (f_lseek(&m_File, f_size(&m_File)) != FR_OK)
-		{
-			CDiagLog::Get().LogLine("mu50 trace seek failed");
-			CloseFile();
-			return false;
-		}
-		m_bFileOpen = true;
-	}
+	// final dump, f_sync per section. (Shared with the RAM-dump
+	// writer via OpenTraceFile: both append to the same file.)
+	if (!OpenTraceFile())
+		return false;
 	// Swap the W-ring halves under the ring lock (microseconds):
 	// the frozen half's [out, in) window is stable from here on,
 	// because the producer is on the other half.
@@ -476,6 +842,8 @@ bool CMU50Trace::WriteDump(u8 nReasons, bool bFinal)
 		strcat(sReasons, "0x3f+");
 	if (nReasons & ReasonStuckVoice)
 		strcat(sReasons, "stuck+");
+	if (nReasons & ReasonRamDump)
+		strcat(sReasons, "ramdump+");
 	if (nReasons & ReasonAutoStop)
 		strcat(sReasons, "autostop+");
 	const size_t nRLen = strlen(sReasons);

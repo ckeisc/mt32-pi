@@ -72,6 +72,14 @@ public:
   }
   // Test hook: write one byte through the bus (peripheral dispatch).
   void dbg_write8(u32 a, u8 v) { bus_write8(a, v); }
+  // Snapshot of the 64 KiB work RAM (H8 0x200000-0x20FFFF) for the
+  // Pi-side RAM-dump trace (H8TRACE §7). The pointer stays valid
+  // for the H8's lifetime; the caller must be the audio thread
+  // while the H8 is not being stepped (the RAM is H8-owned, and
+  // only the audio thread steps it), so the copy is a consistent
+  // snapshot. H8 address A is at ram_[A - 0x200000].
+  const u8* GetWorkRAM() const { return ram_; }
+  static constexpr size_t WorkRAMSize = 65536;
   // Advance until cycles() >= target (or halted). Returns false if the
   // CPU halted on an illegal opcode (see illegal_pc()).
   bool run_until(u64 target);
