@@ -61,6 +61,15 @@ public:
   // 31250 baud as soon as the line is idle. Returns false if the
   // 256-byte queue overruns and the byte is dropped.
   bool queue_midi_byte(u8 b);
+  // Bytes currently waiting in the MIDI queue (0-4095). Read by
+  // the audio thread at each AdvanceH8 for the MU50 trace (the
+  // queue is filled and drained on that thread only, so the
+  // depth is exact, not a racy sample).
+  size_t MidiQueueDepth() const
+  {
+    return static_cast<size_t>((static_cast<unsigned>(midi_q_tail_) -
+                                static_cast<unsigned>(midi_q_head_)) & 4095u);
+  }
   // Test hook: write one byte through the bus (peripheral dispatch).
   void dbg_write8(u32 a, u8 v) { bus_write8(a, v); }
   // Advance until cycles() >= target (or halted). Returns false if the

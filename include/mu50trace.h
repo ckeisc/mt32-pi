@@ -1,0 +1,344 @@
+
+//
+// mu50trace.h
+//
+// mt32-pi - A baremetal MIDI synthesizer for Raspberry Pi
+// Copyright (C) 2020-2023 Dale Whinham <daleyo@gmail.com>
+//
+// This file is part of mt32-pi.
+//
+// mt32-pi is free software: you can redistribute it and/or modify it under the
+// terms of the GNU General Public License as published by the Free Software
+// Foundation, either version 3 of the License, or (at your option) any later
+// version.
+//
+// mt32-pi is distributed in the hope that it will be useful, but WITHOUT ANY
+// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+// FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+// details.
+//
+// You should have received a copy of the GNU General Public License along with
+// mt32-pi. If not, see <http://www.gnu.org/licenses/>.
+//
+
+//
+// MU50 Pi-side trace: the evidence for the E1M1 hung-notes investigation
+// that the host cannot produce.
+//
+// The host repro came back NO REPRO in every configuration (chunk size,
+// worker throttle, snapshot lag), so the hang lives in something the
+// host does not replicate. The remaining candidates, in order:
+//   1. MIDI byte loss on the Pi's UART path -- a note-off dropped at the
+//      UART RX FIFO or the H8 SCI queue during a dense burst, invisible
+//      to the diag counters (which cover only mt32-pi's staging queues)
+//      and to the host (which has no UART).
+//   2. The Pi's actual Render chunk distribution (the host's uniform
+//      [128,512] model is a guess).
+//   3. The 0x3f envelope-status hole firing more often on the Pi.
+//
+// This class logs, in RAM, timestamped by H8 cycle + block seq:
+//   (a) UART RX error counts (overrun / framing / break / parity --
+//       the Circle serial driver reports them, and a lost byte never
+//       reaches the diag counters), H8 SCI queue overruns, and the
+//       SCI queue depth at each AdvanceH8 (max + histogram); plus the
+//       raw MIDI bytes as received, in a small ring, so a lost note-off
+//       can be matched to a hanging voice.
+//   (b) Every 0x01 envelope-status read returning 0x3f, with voice,
+//       snapSeq, keyOnSeq, relSeq, released, and source (overlay vs
+//       snapshot) -- the same fields and the same text format as the
+//       host trace (mu50synth_trace.cpp), so the Pi log is directly
+//       comparable to the host log.
+//   (c) The actual Render nFrames values (chunk-size histogram + the
+//       last 256 values).
+//   (d) The same W-write log as the host trace (cycle, addr, data,
+//       wseq) in a ring, dumped on trigger.
+//
+// A separate feature from the diagnostic log (CDiagLog) AND from the
+// output capture (COutputCapture): own rings, own file, own lock, own
+// drain. Nothing here touches either of those, and neither touches
+// this. It exists only to answer which of the three hypotheses above
+// the Pi actually exhibits.
+//
+// Threading (the diag log's proven shape, not its code path):
+//   * Producers (audio thread Core 2, MIDI thread Core 0) only write
+//     into heap RAM rings / atomic counters -- NEVER any SD I/O, never
+//     a lock held across I/O. The W ring is double-buffered: the
+//     producer pushes into one half while Drain reads the frozen
+//     half; the only lock is a spinlock held for one push / one swap
+//     (microseconds), never across SD I/O. The other logs are
+//     single-producer with release/acquire index discipline, so they
+//     need no lock at all.
+//   * Consumer: Core 1 (CMT32Pi::UITask, alongside CDiagLog::Drain
+//     and COutputCapture::Drain) pops the rings and appends text
+//     sections to SD:/mu50-trace.log, f_sync per dump, under a FatFs
+//     guard lock. Only Drain() touches the file.
+//   * A full ring DROPS the oldest entries (W ring, MIDI bytes) or
+//     stops appending and counts the overflow (0x3f log, stuck
+//     reports) instead of blocking a producer.
+//
+// Triggers (dump the ring to SD): (i) any UART RX overrun or SCI
+// queue overrun; (ii) any 0x3f envelope read; (iii) a voice still
+// sounding >5 s after its release write (envelope byte still !=
+// 0x3f, 5 s = 50M H8 cycles at 10 MHz). Dumps are rate-limited to
+// one per 2 s (the counters and the 0x3f log are cumulative and kept
+// whole, so a delayed dump loses nothing but the W window slides);
+// the W ring is swapped on every dump, so each dump covers the
+// window since the previous one. Auto-stop: a final dump + file
+// close after the song ends + 10 s of silence and a quiescent H8,
+// mirroring the capture auto-stop (5 s silence + quiescent).
+//
+// What settles it: UART overrun > 0 during E1M1 and a lost byte
+// matching a hanging voice -> the fix is in the UART/SCI path, not
+// the synth. Overruns 0 and 0x3f reads frequent on the Pi -> the
+// fix is the overlay equality case. Neither fires -> the hang is in
+// the firmware's voice-table logic and the W log around a hang is
+// the next evidence.
+//
+// RAM: two 1 MiB W-ring halves + 4096-entry 0x3f log (~160 KiB) +
+// 32 KiB MIDI-bytes ring (heap-allocated at Initialize -- NOT
+// static arrays, so they do not count against the kernel image
+// size guard). The Pi Zero 2 W heap is ~470 MB. The diag log's
+// heap_free_low_kb number is NOT a budget: it is only the
+// never-bumped tail of Circle's bump allocator, not total free RAM.
+//
+// Gated by [mu50_trace] enabled in mt32-pi.cfg; DEFAULT OFF. When
+// disabled, Initialize() allocates nothing and every method is a
+// no-op, so a normal kernel neither writes trace logs nor pays the
+// hooks.
+//
+
+#ifndef _mu50trace_h
+#define _mu50trace_h
+
+#include <circle/spinlock.h>
+#include <circle/types.h>
+#include <fatfs/ff.h>
+
+class CMU50Trace
+{
+public:
+	static CMU50Trace& Get();
+
+	// Call once after the config has been loaded and the SD card is
+	// mounted (next to COutputCapture::Initialize). Reads the
+	// [mu50_trace] flag and allocates the rings. Opens no file;
+	// the file is created on the first dump.
+	void Initialize();
+
+	bool IsEnabled() const { return m_bEnabled; }
+
+	// Dump trigger reasons (bitmask, OR-accumulate).
+	enum TReason : u8
+	{
+		ReasonOverrun   = 0x01,	// UART RX error or SCI queue overrun
+		ReasonEnv0x3f   = 0x02,	// a 0x01 envelope read returned 0x3f
+		ReasonStuckVoice = 0x04,	// a voice sounding >5 s after release
+		ReasonAutoStop  = 0x08	// song end + 10 s silence (final dump)
+	};
+
+	// Stuck-voice threshold: 5 s of H8 cycles at the 10 MHz H8
+	// clock. The AdvanceH8 scan (mu50synth.cpp) compares a
+	// voice's release cycle against this.
+	static constexpr u64 StuckThresholdCycles = 50000000ULL;	// 5 s @ 10 MHz
+
+	// --- Audio-thread producers (Core 2, CMU50Synth) ---
+	// Log one H8->SWP write (OnH8SwpWrite, inside if (m_pSynth),
+	// same placement as the host trace). nWSeq is
+	// m_nNextPublishSeq + 1, as in the host log.
+	void LogSwpWrite(u64 nCycle, u16 nAddr, u8 nData, u64 nWSeq);
+	// Log one envelope-status read returning 0x3f (OnH8SwpRead,
+	// OverlayState lambda, slot 1 only). Same fields and order as
+	// the host TTraceR. Also requests a dump (ReasonEnv0x3f).
+	void LogEnvRead(u64 nCycle, u8 nVoice, u8 nValue, u64 nSnapSeq,
+	                u64 nKeyOnSeq, u64 nRelSeq, bool bReleased, u8 nSrc);
+	// Render chunk size (CMU50Synth::Render(float) entry).
+	void LogChunk(size_t nFrames);
+	// H8 SCI queue depth at each AdvanceH8 (Mu50H8::MidiQueueDepth).
+	void LogSciDepth(size_t nDepth);
+	// A queue_midi_byte call returned false (DrainMidiStage /
+	// QueueMIDIMessageBytes): a byte was dropped at the SCI queue.
+	// Also requests a dump (ReasonOverrun).
+	void LogSciOverrun();
+	// A voice is still sounding 5 s after its release write
+	// (AdvanceH8 scan). Also requests a dump (ReasonStuckVoice).
+	void LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nReleaseCycle);
+
+	// --- Core-0 producers (CMT32Pi) ---
+	// The serial Read returned a negative error (ReceiveSerialMIDI):
+	// SERIAL_ERROR_OVERRUN / FRAMING / BREAK / PARITY. An overrun
+	// also requests a dump (ReasonOverrun); the other errors are
+	// counted only (they corrupt bytes, they do not prove a loss).
+	void LogUartError(int nError);
+	// Raw MIDI bytes as received (UpdateMIDI, after the read, before
+	// parsing, MU50-current gated). nSource: 0 = serial UART,
+	// 1 = USB serial, 2 = MIDI ring buffer. Also marks the session
+	// active (the bytes are the received stream the file is diffed
+	// against).
+	void LogMidiBytes(const u8* pData, size_t nBytes, u8 nSource);
+	// MIDI thread (CMT32Pi::OnShortMessage / OnSysExMessage): report
+	// one message routed to the MU50 synth. Refreshes the activity
+	// timestamp the 10 s auto-stop timer reads. No SD I/O here.
+	void NoteActivity();
+
+	// Request a dump with the given reasons (any thread). Reasons
+	// OR-accumulate into the pending mask; Drain() rate-limits the
+	// actual dumps to one per 2 s.
+	void RequestDump(u8 nReasons);
+
+	// Request a final dump + file close (e.g. synth switch away
+	// from MU50). The file is finalized by the next Drain(); no SD
+	// I/O here.
+	void RequestStop();
+
+	// Core 1 (CMT32Pi::UITask, next to COutputCapture::Drain):
+	// write a pending dump section (rate-limited), and the final
+	// dump + close on the auto-stop (10 s silence + quiescent H8)
+	// or a stop request, when the session saw activity. bQuiescent
+	// is the MU50 H8 quiescence (CMU50Synth::SplitQueuesQuiescent).
+	// No-op when disabled.
+	//
+	// Returns what the UI layer should announce (if anything):
+	// Dumped (with the dump's reason mask) when a section was
+	// written and synced, Failed when a dump aborts on an SD error.
+	// The caller (CMT32Pi::UITask) turns these into LCDLog notices;
+	// this class never touches the LCD itself.
+	enum class TDrainEvent : u8
+	{
+		None,
+		Dumped,
+		Failed
+	};
+	struct TDrainOutcome
+	{
+		TDrainEvent Event;
+		u8 nReasons;	// TReason mask, valid for Dumped only
+	};
+	TDrainOutcome Drain(bool bQuiescent);
+
+	// Counters (diag-log reporting; __atomic access).
+	u64 GetUartOverruns() const;	// PL011 / driver-ring overruns
+	u64 GetSciOverruns() const;	// H8 SCI queue (4096 B) overruns
+	u64 GetEnv0x3fReads() const;	// 0x3f envelope reads logged
+	u64 GetWEntries() const;	// W writes logged (total)
+
+private:
+	CMU50Trace();
+
+	// One W-write log entry: the host TTraceW, same field order
+	// (cycle, addr, data, wseq) so the Pi text dump matches the
+	// host format exactly (W %llu %04x %02x %llu).
+	struct TTraceW
+	{
+		u64 nCycle;
+		u16 nAddr;
+		u8 nData;
+		u64 nWSeq;
+	};
+	// One 0x3f envelope-read entry: the host TTraceR, same field
+	// order (cycle, voice, value, snapSeq, keyOnSeq, relSeq,
+	// released, src) so the Pi text dump matches the host format
+	// (R %llu %u %02x %llu %llu %llu %u %u).
+	struct TTraceR
+	{
+		u64 nCycle;
+		u8 nVoice;
+		u8 nValue;
+		u64 nSnapSeq;
+		u64 nKeyOnSeq;
+		u64 nRelSeq;
+		u8 bReleased;
+		u8 nSrc;
+	};
+	struct TStuckVoice
+	{
+		u64 nCycle;		// H8 cycle of the scan that fired
+		u8 nVoice;
+		u8 nEnvelope;		// snapshot envelope byte (still != 0x3f)
+		u64 nReleaseCycle;	// H8 cycle of the release write
+	};
+
+	// W ring: two 1 MiB halves, double-buffered. The producer
+	// pushes into m_nActiveHalf (entry ring, overwriting the oldest
+	// entry when full); Drain swaps the active half under
+	// m_RingLock and writes the frozen half's unread entries.
+	// m_RingLock is held only for one push / one swap (microseconds),
+	// never across SD I/O.
+	static constexpr size_t WEntriesPerHalf = (1024 * 1024) / sizeof(TTraceW);
+	static constexpr size_t RLogCapacity = 4096;	// 0x3f entries kept whole
+	static constexpr size_t StuckCapacity = 16;	// stuck-voice reports
+	static constexpr size_t MidiRingBytes = 32 * 1024;
+	static constexpr u64 DumpCooldownUs = 2000000ULL;	// 2 s between dumps
+	static constexpr u64 AutoStopTimeoutUs = 10000000ULL;	// 10 s silence
+
+	// Chunk histogram buckets (frames): edges {64,128,192,256,384,
+	// 512,768,1024,2048} -> 10 buckets; the last-256 ring holds the
+	// raw values for the distribution shape.
+	static constexpr size_t ChunkBuckets = 10;
+	static constexpr size_t ChunkLastN = 256;
+	// SCI depth histogram buckets: edges {0,8,32,128,512,2048} ->
+	// 7 buckets (0, 1-8, 9-32, 33-128, 129-512, 513-2048, 2049+).
+	static constexpr size_t SciBuckets = 7;
+
+	bool WriteDump(u8 nReasons, bool bFinal);	// Drain only
+	bool WriteLine(const char* pLine);	// Drain only, f_write + check
+	bool WriteText(const char* pText, size_t nBytes);	// Drain only
+	void CloseFile();	// Drain only
+
+	bool m_bEnabled;
+	FIL m_File;
+	CSpinLock m_Lock;	// FatFs guard: only Drain() touches m_File
+	// __atomic access everywhere (plain fields + builtins, the
+	// mu50synth.h pattern -- no <atomic>, Circle-compatible).
+	u64 m_nLastActivityUs;	// Core-0-written (ticks, us)
+	u64 m_nLastDumpUs;	// Drain only: last dump time (ticks, us)
+	u64 m_nDumpCount;	// Drain only: sections written
+	bool m_bFileOpen;	// Drain only: m_File is open
+	bool m_bFileBroken;	// Drain only: SD error; skip dumps this session
+	bool m_bStopRequested;	// set by RequestStop, Drain only after
+	bool m_bSessionActive;	// any W / MIDI byte / counter this session
+	u8 m_nPendingReasons;	// OR-accumulated dump triggers
+	// Counters (atomic).
+	u64 m_nUartOverruns;
+	u64 m_nUartFraming;
+	u64 m_nUartBreak;
+	u64 m_nUartParity;
+	u64 m_nSciOverruns;
+	u64 m_nSciDepthMax;
+	u64 m_nMidiBytes;	// total bytes into the MIDI ring
+	u64 m_nMidiBytesSerial;
+	u64 m_nMidiBytesUsb;
+	u64 m_nMidiBytesRingBuf;
+	u64 m_nWEntries;
+	u64 m_nREntries;	// 0x3f reads logged
+	u64 m_nRDropped;	// 0x3f reads past the cap
+	u64 m_nStuckReports;
+	u64 m_nStuckDropped;
+	u64 m_nChunkTotal;
+	u64 m_nChunkMin;
+	u64 m_nChunkMax;
+	u64 m_nChunkBuckets[ChunkBuckets];
+	u64 m_nSciBuckets[SciBuckets];
+	// W ring (heap, two halves).
+	CSpinLock m_RingLock;	// one push / one swap only, never I/O
+	TTraceW* m_pWRing[2];
+	u64 m_nWIn[2];		// producer entry index (monotonic, per half)
+	u64 m_nWOut[2];		// consumer entry index (monotonic, per half)
+	unsigned m_nActiveHalf;	// producer's half (under m_RingLock)
+	// 0x3f log (heap, linear append to RLogCapacity, then stop).
+	TTraceR* m_pRLog;
+	u64 m_nRIn;		// producer append index (monotonic)
+	u64 m_nRDumped;		// Drain only: entries already written
+	// Stuck-voice reports (heap, linear append to StuckCapacity).
+	TStuckVoice* m_pStuckLog;
+	u64 m_nStuckIn;		// producer append index (monotonic)
+	u64 m_nStuckDumped;	// Drain only: reports already written
+	// Received-MIDI-bytes ring (heap, circular byte ring).
+	u8* m_pMidiRing;
+	u64 m_nMidiIn;		// producer byte index (monotonic)
+	u64 m_nMidiDumped;	// Drain only: bytes already written
+	// Last-256 chunk values (member array: 512 B, no image impact).
+	u16 m_nChunkLast[ChunkLastN];
+	u64 m_nChunkLastIn;	// producer index (monotonic)
+};
+
+#endif

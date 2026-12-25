@@ -1,0 +1,740 @@
+
+//
+// mu50trace.cpp
+//
+// MU50 Pi-side trace: the evidence for the E1M1 hung-notes
+// investigation that the host cannot produce. See mu50trace.h for
+// the design, the threading rules, and what settles the hypotheses.
+//
+// Shape (the diag log's proven pattern, not its code path): the
+// audio thread (Core 2) and the MIDI thread (Core 0) only write
+// into heap RAM rings / atomic counters -- NEVER any SD I/O, never
+// a lock held across I/O. Core 1 (UITask, Drain) pops the rings and
+// appends text sections to SD:/mu50-trace.log, f_sync per dump,
+// under a FatFs guard lock. Only Drain() touches the file.
+//
+
+#include "mu50trace.h"
+#include "config.h"
+#include "diaglog.h"
+#include <circle/serial.h>
+#include <circle/timer.h>
+#include <cstdio>
+#include <cstring>
+
+// LogUartError takes the raw Circle serial error code as Read()
+// returns it (a negative SERIAL_ERROR_* value), and switches on
+// the -SERIAL_ERROR_* constants from <circle/serial.h> (the real
+// one on the kernel build; the host test's stub defines the same
+// constants).
+
+CMU50Trace::CMU50Trace()
+:	m_bEnabled(false),
+	m_nLastActivityUs(0),
+	m_nLastDumpUs(0),
+	m_nDumpCount(0),
+	m_bFileOpen(false),
+	m_bFileBroken(false),
+	m_bStopRequested(false),
+	m_bSessionActive(false),
+	m_nPendingReasons(0),
+	m_nUartOverruns(0),
+	m_nUartFraming(0),
+	m_nUartBreak(0),
+	m_nUartParity(0),
+	m_nSciOverruns(0),
+	m_nSciDepthMax(0),
+	m_nMidiBytes(0),
+	m_nMidiBytesSerial(0),
+	m_nMidiBytesUsb(0),
+	m_nMidiBytesRingBuf(0),
+	m_nWEntries(0),
+	m_nREntries(0),
+	m_nRDropped(0),
+	m_nStuckReports(0),
+	m_nStuckDropped(0),
+	m_nChunkTotal(0),
+	m_nChunkMin(0),
+	m_nChunkMax(0),
+	m_nWIn{0, 0},
+	m_nWOut{0, 0},
+	m_nActiveHalf(0),
+	m_pRLog(nullptr),
+	m_nRIn(0),
+	m_nRDumped(0),
+	m_pStuckLog(nullptr),
+	m_nStuckIn(0),
+	m_nStuckDumped(0),
+	m_pMidiRing(nullptr),
+	m_nMidiIn(0),
+	m_nMidiDumped(0),
+	m_nChunkLastIn(0)
+{
+	m_pWRing[0] = nullptr;
+	m_pWRing[1] = nullptr;
+	for (size_t i = 0; i < ChunkBuckets; ++i)
+		m_nChunkBuckets[i] = 0;
+	for (size_t i = 0; i < SciBuckets; ++i)
+		m_nSciBuckets[i] = 0;
+	for (size_t i = 0; i < ChunkLastN; ++i)
+		m_nChunkLast[i] = 0;
+}
+
+CMU50Trace& CMU50Trace::Get()
+{
+	static CMU50Trace s_Trace;
+	return s_Trace;
+}
+
+void CMU50Trace::Initialize()
+{
+	CConfig* pConfig = CConfig::Get();
+	if (!pConfig->MU50TraceEnabled)
+	{
+		// Disabled (the default): allocate nothing, every method
+		// is a no-op, the hooks cost one branch each.
+		return;
+	}
+	m_bEnabled = true;
+	m_pWRing[0] = new TTraceW[WEntriesPerHalf];
+	m_pWRing[1] = new TTraceW[WEntriesPerHalf];
+	m_pRLog = new TTraceR[RLogCapacity];
+	m_pStuckLog = new TStuckVoice[StuckCapacity];
+	m_pMidiRing = new u8[MidiRingBytes];
+	if (!m_pWRing[0] || !m_pWRing[1] || !m_pRLog ||
+	    !m_pStuckLog || !m_pMidiRing)
+	{
+		// Out of heap (should not happen: ~2.2 MiB of a ~470 MiB
+		// heap): disable rather than run with a partial ring set.
+		CDiagLog::Get().LogLine("mu50 trace allocation failed");
+		m_bEnabled = false;
+		return;
+	}
+	CDiagLog::Get().LogLine("mu50 trace enabled wring=%u entries rlog=%u midiring=%u",
+	                        static_cast<unsigned>(WEntriesPerHalf),
+	                        static_cast<unsigned>(RLogCapacity),
+	                        static_cast<unsigned>(MidiRingBytes));
+}
+
+void CMU50Trace::LogSwpWrite(u64 nCycle, u16 nAddr, u8 nData, u64 nWSeq)
+{
+	if (!m_bEnabled)
+		return;
+	// Mark the session active (once per session; the relaxed load
+	// keeps the per-write cost to one branch + one load).
+	if (!__atomic_load_n(&m_bSessionActive, __ATOMIC_RELAXED))
+		__atomic_store_n(&m_bSessionActive, true, __ATOMIC_RELEASE);
+	TTraceW Entry;
+	Entry.nCycle = nCycle;
+	Entry.nAddr = nAddr;
+	Entry.nData = nData;
+	Entry.nWSeq = nWSeq;
+	// One push under the ring lock (microseconds): the lock also
+	// guards the swap, so the producer can never push into the
+	// half Drain is reading. Never held across I/O.
+	m_RingLock.Acquire();
+	const unsigned nHalf = m_nActiveHalf;
+	u64 nIn = m_nWIn[nHalf];
+	u64 nOut = m_nWOut[nHalf];
+	if (nIn - nOut >= WEntriesPerHalf)
+		++m_nWOut[nHalf];	// circular: drop the oldest entry
+	m_pWRing[nHalf][nIn % WEntriesPerHalf] = Entry;
+	m_nWIn[nHalf] = nIn + 1;
+	m_RingLock.Release();
+	__atomic_add_fetch(&m_nWEntries, 1, __ATOMIC_RELAXED);
+}
+
+void CMU50Trace::LogEnvRead(u64 nCycle, u8 nVoice, u8 nValue, u64 nSnapSeq,
+                            u64 nKeyOnSeq, u64 nRelSeq, bool bReleased, u8 nSrc)
+{
+	if (!m_bEnabled)
+		return;
+	const u64 nIn = m_nRIn;	// audio thread only (plain read is fine)
+	if (nIn < RLogCapacity)
+	{
+		// Payload first, then the RELEASE store of the index: the
+		// consumer ACQUIRE-loads the index before reading, so it
+		// only ever sees fully-written entries.
+		m_pRLog[nIn].nCycle = nCycle;
+		m_pRLog[nIn].nVoice = nVoice;
+		m_pRLog[nIn].nValue = nValue;
+		m_pRLog[nIn].nSnapSeq = nSnapSeq;
+		m_pRLog[nIn].nKeyOnSeq = nKeyOnSeq;
+		m_pRLog[nIn].nRelSeq = nRelSeq;
+		m_pRLog[nIn].bReleased = bReleased ? 1 : 0;
+		m_pRLog[nIn].nSrc = nSrc;
+		__atomic_store_n(&m_nRIn, nIn + 1, __ATOMIC_RELEASE);
+	}
+	else
+	{
+		__atomic_add_fetch(&m_nRDropped, 1, __ATOMIC_RELAXED);
+	}
+	__atomic_add_fetch(&m_nREntries, 1, __ATOMIC_RELAXED);
+	RequestDump(ReasonEnv0x3f);
+}
+
+void CMU50Trace::LogChunk(size_t nFrames)
+{
+	if (!m_bEnabled)
+		return;
+	static const size_t Edges[ChunkBuckets - 1] =
+		{ 64, 128, 192, 256, 384, 512, 768, 1024, 2048 };
+	size_t nBucket = ChunkBuckets - 1;
+	for (size_t i = 0; i < ChunkBuckets - 1; ++i)
+	{
+		if (nFrames < Edges[i])
+		{
+			nBucket = i;
+			break;
+		}
+	}
+	__atomic_add_fetch(&m_nChunkBuckets[nBucket], 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&m_nChunkTotal, 1, __ATOMIC_RELAXED);
+	// Min/max are diagnostics only: relaxed atomics (a stale value
+	// by one block is irrelevant, and aligned u64 accesses are
+	// single-copy on ARM, so no tearing).
+	const u64 nOldMin = __atomic_load_n(&m_nChunkMin, __ATOMIC_RELAXED);
+	if (m_nChunkTotal == 1 || nFrames < nOldMin)
+		__atomic_store_n(&m_nChunkMin, nFrames, __ATOMIC_RELAXED);
+	const u64 nOldMax = __atomic_load_n(&m_nChunkMax, __ATOMIC_RELAXED);
+	if (nFrames > nOldMax)
+		__atomic_store_n(&m_nChunkMax, nFrames, __ATOMIC_RELAXED);
+	// Last-256 ring: a single u16 write is atomic; the consumer
+	// may read a mix of old/new values around the write position,
+	// which is harmless for a diagnostic.
+	m_nChunkLast[m_nChunkLastIn % ChunkLastN] = static_cast<u16>(nFrames);
+	__atomic_store_n(&m_nChunkLastIn, m_nChunkLastIn + 1, __ATOMIC_RELEASE);
+}
+
+void CMU50Trace::LogSciDepth(size_t nDepth)
+{
+	if (!m_bEnabled)
+		return;
+	static const size_t Edges[SciBuckets - 1] = { 0, 8, 32, 128, 512, 2048 };
+	size_t nBucket = 0;
+	if (nDepth == 0)
+		nBucket = 0;
+	else
+	{
+		nBucket = SciBuckets - 1;
+		for (size_t i = 1; i < SciBuckets - 1; ++i)
+		{
+			if (nDepth <= Edges[i])
+			{
+				nBucket = i;
+				break;
+			}
+		}
+	}
+	__atomic_add_fetch(&m_nSciBuckets[nBucket], 1, __ATOMIC_RELAXED);
+	const u64 nOldMax = __atomic_load_n(&m_nSciDepthMax, __ATOMIC_RELAXED);
+	if (nDepth > nOldMax)
+		__atomic_store_n(&m_nSciDepthMax, nDepth, __ATOMIC_RELAXED);
+}
+
+void CMU50Trace::LogSciOverrun()
+{
+	if (!m_bEnabled)
+		return;
+	__atomic_add_fetch(&m_nSciOverruns, 1, __ATOMIC_RELAXED);
+	RequestDump(ReasonOverrun);
+}
+
+void CMU50Trace::LogStuckVoice(u64 nCycle, u8 nVoice, u8 nEnvelope, u64 nReleaseCycle)
+{
+	if (!m_bEnabled)
+		return;
+	const u64 nIn = m_nStuckIn;	// audio thread only (plain read)
+	if (nIn < StuckCapacity)
+	{
+		m_pStuckLog[nIn].nCycle = nCycle;
+		m_pStuckLog[nIn].nVoice = nVoice;
+		m_pStuckLog[nIn].nEnvelope = nEnvelope;
+		m_pStuckLog[nIn].nReleaseCycle = nReleaseCycle;
+		__atomic_store_n(&m_nStuckIn, nIn + 1, __ATOMIC_RELEASE);
+	}
+	else
+	{
+		__atomic_add_fetch(&m_nStuckDropped, 1, __ATOMIC_RELAXED);
+	}
+	__atomic_add_fetch(&m_nStuckReports, 1, __ATOMIC_RELAXED);
+	RequestDump(ReasonStuckVoice);
+}
+
+void CMU50Trace::LogUartError(int nError)
+{
+	if (!m_bEnabled)
+		return;
+	switch (nError)
+	{
+	case -SERIAL_ERROR_OVERRUN:
+		__atomic_add_fetch(&m_nUartOverruns, 1, __ATOMIC_RELAXED);
+		RequestDump(ReasonOverrun);
+		break;
+	case -SERIAL_ERROR_FRAMING:
+		__atomic_add_fetch(&m_nUartFraming, 1, __ATOMIC_RELAXED);
+		break;
+	case -SERIAL_ERROR_BREAK:
+		__atomic_add_fetch(&m_nUartBreak, 1, __ATOMIC_RELAXED);
+		break;
+	case -SERIAL_ERROR_PARITY:
+		__atomic_add_fetch(&m_nUartParity, 1, __ATOMIC_RELAXED);
+		break;
+	default:
+		break;
+	}
+}
+
+void CMU50Trace::LogMidiBytes(const u8* pData, size_t nBytes, u8 nSource)
+{
+	if (!m_bEnabled || nBytes == 0)
+		return;
+	if (!__atomic_load_n(&m_bSessionActive, __ATOMIC_RELAXED))
+		__atomic_store_n(&m_bSessionActive, true, __ATOMIC_RELEASE);
+	switch (nSource)
+	{
+	case 0:
+		__atomic_add_fetch(&m_nMidiBytesSerial, nBytes, __ATOMIC_RELAXED);
+		break;
+	case 1:
+		__atomic_add_fetch(&m_nMidiBytesUsb, nBytes, __ATOMIC_RELAXED);
+		break;
+	default:
+		__atomic_add_fetch(&m_nMidiBytesRingBuf, nBytes, __ATOMIC_RELAXED);
+		break;
+	}
+	// Circular byte ring, single producer (Core 0): write the bytes,
+	// then one RELEASE store of the index. The consumer ACQUIRE-loads
+	// the index before reading, so it only sees fully-written bytes.
+	// The ring holds 32 KiB; the producer laps it in ~64 s at the
+	// E1M1 byte rate, while the consumer's copy takes <1 ms, so the
+	// producer cannot overwrite the window mid-copy.
+	const u64 nIn = m_nMidiIn;	// Core 0 only (plain read is fine)
+	for (size_t i = 0; i < nBytes; ++i)
+		m_pMidiRing[(nIn + i) % MidiRingBytes] = pData[i];
+	__atomic_store_n(&m_nMidiIn, nIn + nBytes, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&m_nMidiBytes, nBytes, __ATOMIC_RELAXED);
+}
+
+void CMU50Trace::NoteActivity()
+{
+	if (!m_bEnabled)
+		return;
+	__atomic_store_n(&m_nLastActivityUs, CTimer::Get()->GetClockTicks(), __ATOMIC_RELAXED);
+}
+
+void CMU50Trace::RequestDump(u8 nReasons)
+{
+	if (!m_bEnabled)
+		return;
+	__atomic_fetch_or(&m_nPendingReasons, nReasons, __ATOMIC_RELAXED);
+}
+
+void CMU50Trace::RequestStop()
+{
+	if (!m_bEnabled)
+		return;
+	__atomic_store_n(&m_bStopRequested, true, __ATOMIC_RELEASE);
+}
+
+CMU50Trace::TDrainOutcome CMU50Trace::Drain(bool bQuiescent)
+{
+	TDrainOutcome Outcome{ TDrainEvent::None, 0 };
+	if (!m_bEnabled)
+		return Outcome;
+	const u64 nNowUs = CTimer::Get()->GetClockTicks();
+	const bool bActive = __atomic_load_n(&m_bSessionActive, __ATOMIC_ACQUIRE);
+	const bool bStopReq = __atomic_load_n(&m_bStopRequested, __ATOMIC_ACQUIRE);
+	const u64 nLastAct = __atomic_load_n(&m_nLastActivityUs, __ATOMIC_RELAXED);
+	// Final dump + close: stop requested, or 10 s of silence with a
+	// quiescent H8, once the session saw activity. The final dump
+	// bypasses the 2 s dump cooldown: it is the last evidence.
+	const bool bFinal = bActive &&
+		(bStopReq || (bQuiescent && (nNowUs - nLastAct >= AutoStopTimeoutUs)));
+	u8 nPending = __atomic_load_n(&m_nPendingReasons, __ATOMIC_RELAXED);
+	if (bFinal)
+	{
+		if (m_bFileBroken)
+		{
+			// The SD failed earlier this session: nothing more
+			// can be written; just reset for the next session.
+			__atomic_store_n(&m_bStopRequested, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&m_bSessionActive, false, __ATOMIC_RELEASE);
+			m_bFileBroken = false;
+			m_nLastDumpUs = 0;
+			return Outcome;
+		}
+		const u8 nReasons = static_cast<u8>(nPending | ReasonAutoStop);
+		// Clear only the bits that were pending when read: a
+		// trigger arriving during the dump keeps its bit.
+		__atomic_fetch_and(&m_nPendingReasons, static_cast<u8>(~nPending), __ATOMIC_RELAXED);
+		if (WriteDump(nReasons, true))
+		{
+			Outcome.Event = TDrainEvent::Dumped;
+			Outcome.nReasons = nReasons;
+		}
+		else
+		{
+			Outcome.Event = TDrainEvent::Failed;
+			m_bFileBroken = true;
+		}
+		__atomic_store_n(&m_bStopRequested, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&m_bSessionActive, false, __ATOMIC_RELEASE);
+		m_nLastDumpUs = 0;
+		return Outcome;
+	}
+	if (nPending == 0 || m_bFileBroken)
+		return Outcome;
+	// Rate-limit: one dump per 2 s (the first dump is immediate).
+	// The counters and the 0x3f log are cumulative and kept whole,
+	// so a delayed dump loses nothing but the W window slides.
+	if (m_nDumpCount > 0 && (nNowUs - m_nLastDumpUs < DumpCooldownUs))
+		return Outcome;
+	__atomic_fetch_and(&m_nPendingReasons, static_cast<u8>(~nPending), __ATOMIC_RELAXED);
+	if (WriteDump(nPending, false))
+	{
+		m_nLastDumpUs = nNowUs;
+		Outcome.Event = TDrainEvent::Dumped;
+		Outcome.nReasons = nPending;
+	}
+	else
+	{
+		Outcome.Event = TDrainEvent::Failed;
+		m_bFileBroken = true;
+	}
+	return Outcome;
+}
+
+bool CMU50Trace::WriteLine(const char* pLine)
+{
+	UINT nWritten = 0;
+	if (f_write(&m_File, pLine, static_cast<UINT>(strlen(pLine)), &nWritten) != FR_OK)
+		return false;
+	return nWritten == strlen(pLine);
+}
+
+bool CMU50Trace::WriteText(const char* pText, size_t nBytes)
+{
+	UINT nWritten = 0;
+	if (f_write(&m_File, pText, static_cast<UINT>(nBytes), &nWritten) != FR_OK)
+		return false;
+	return nWritten == nBytes;
+}
+
+void CMU50Trace::CloseFile()
+{
+	if (m_bFileOpen)
+	{
+		f_close(&m_File);
+		m_bFileOpen = false;
+	}
+}
+
+bool CMU50Trace::WriteDump(u8 nReasons, bool bFinal)
+{
+	// Open (append) on the first dump of the boot: FA_OPEN_ALWAYS
+	// creates the file, or opens the existing one; f_lseek to the
+	// end keeps earlier boots' dumps. The file stays open until the
+	// final dump, f_sync per section.
+	if (!m_bFileOpen)
+	{
+		if (f_open(&m_File, "SD:/mu50-trace.log", FA_WRITE | FA_OPEN_ALWAYS) != FR_OK)
+		{
+			CDiagLog::Get().LogLine("mu50 trace open failed");
+			return false;
+		}
+		if (f_lseek(&m_File, f_size(&m_File)) != FR_OK)
+		{
+			CDiagLog::Get().LogLine("mu50 trace seek failed");
+			CloseFile();
+			return false;
+		}
+		m_bFileOpen = true;
+	}
+	// Swap the W-ring halves under the ring lock (microseconds):
+	// the frozen half's [out, in) window is stable from here on,
+	// because the producer is on the other half.
+	unsigned nFrozen = 0;
+	u64 nWIn = 0;
+	u64 nWOut = 0;
+	m_RingLock.Acquire();
+	nFrozen = m_nActiveHalf;
+	m_nActiveHalf = 1 - m_nActiveHalf;
+	nWIn = m_nWIn[nFrozen];
+	nWOut = m_nWOut[nFrozen];
+	m_RingLock.Release();
+
+	char sLine[512];
+	// Reason names for the header.
+	char sReasons[64];
+	sReasons[0] = '\0';
+	if (nReasons & ReasonOverrun)
+		strcat(sReasons, "overrun+");
+	if (nReasons & ReasonEnv0x3f)
+		strcat(sReasons, "0x3f+");
+	if (nReasons & ReasonStuckVoice)
+		strcat(sReasons, "stuck+");
+	if (nReasons & ReasonAutoStop)
+		strcat(sReasons, "autostop+");
+	const size_t nRLen = strlen(sReasons);
+	if (nRLen > 0)
+		sReasons[nRLen - 1] = '\0';	// drop the trailing '+'
+	else
+		strcpy(sReasons, "none");
+	snprintf(sLine, sizeof sLine,
+	         "# --- mu50-trace dump %llu reason=%s t=%llums%s ---\n",
+	         static_cast<unsigned long long>(m_nDumpCount + 1),
+	         sReasons,
+	         static_cast<unsigned long long>(CTimer::Get()->GetClockTicks() / 1000),
+	         bFinal ? " final" : "");
+	if (!WriteLine(sLine))
+		goto fail;
+	snprintf(sLine, sizeof sLine,
+	         "# counters: uart_overrun=%llu uart_framing=%llu uart_break=%llu uart_parity=%llu sci_overrun=%llu sci_depth_max=%llu midi_bytes=%llu (serial=%llu usb=%llu ringbuf=%llu) w_entries=%llu r_entries=%llu r_dropped=%llu stuck=%llu stuck_dropped=%llu dumps=%llu\n",
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartOverruns, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartFraming, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartBreak, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nUartParity, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nSciOverruns, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nSciDepthMax, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nMidiBytes, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nMidiBytesSerial, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nMidiBytesUsb, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nMidiBytesRingBuf, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nWEntries, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nREntries, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nRDropped, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nStuckReports, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(__atomic_load_n(&m_nStuckDropped, __ATOMIC_RELAXED)),
+	         static_cast<unsigned long long>(m_nDumpCount));
+	if (!WriteLine(sLine))
+		goto fail;
+	{
+		// Chunk histogram: buckets <64, 64-127, 128-191, 192-255,
+		// 256-383, 384-511, 512-767, 768-1023, 1024-2047, >=2048.
+		const u64 nTotal = __atomic_load_n(&m_nChunkTotal, __ATOMIC_RELAXED);
+		snprintf(sLine, sizeof sLine,
+		         "# chunks: n=%llu min=%llu max=%llu buckets=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+		         static_cast<unsigned long long>(nTotal),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkMin, __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkMax, __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[0], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[1], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[2], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[3], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[4], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[5], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[6], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[7], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[8], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nChunkBuckets[9], __ATOMIC_RELAXED)));
+		if (!WriteLine(sLine))
+			goto fail;
+		// Last 256 chunk values, in order (oldest first).
+		char sChunkBuf[4096];
+		size_t nChunkLen = 0;
+		sChunkBuf[0] = '\0';
+		const u64 nLastIn = __atomic_load_n(&m_nChunkLastIn, __ATOMIC_ACQUIRE);
+		const u64 nLastCount = nLastIn < ChunkLastN ? nLastIn : ChunkLastN;
+		nChunkLen += static_cast<size_t>(snprintf(sChunkBuf + nChunkLen,
+			sizeof sChunkBuf - nChunkLen, "# chunks last%llu:",
+			static_cast<unsigned long long>(nLastCount)));
+		for (u64 i = 0; i < nLastCount; ++i)
+		{
+			const u16 nVal = m_nChunkLast[(nLastIn - nLastCount + i) % ChunkLastN];
+			if (nChunkLen > sizeof sChunkBuf - 16)
+			{
+				// Flush mid-list; the next chunk continues the line.
+				if (!WriteText(sChunkBuf, nChunkLen))
+					goto fail;
+				nChunkLen = 0;
+			}
+			nChunkLen += static_cast<size_t>(snprintf(sChunkBuf + nChunkLen,
+				sizeof sChunkBuf - nChunkLen, " %u", static_cast<unsigned>(nVal)));
+		}
+		nChunkLen += static_cast<size_t>(snprintf(sChunkBuf + nChunkLen,
+			sizeof sChunkBuf - nChunkLen, "\n"));
+		if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+			goto fail;
+	}
+	{
+		// SCI depth histogram: buckets 0, 1-8, 9-32, 33-128, 129-512,
+		// 513-2048, 2049+.
+		snprintf(sLine, sizeof sLine,
+		         "# sci depth: max=%llu buckets=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciDepthMax, __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[0], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[1], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[2], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[3], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[4], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[5], __ATOMIC_RELAXED)),
+		         static_cast<unsigned long long>(__atomic_load_n(&m_nSciBuckets[6], __ATOMIC_RELAXED)));
+		if (!WriteLine(sLine))
+			goto fail;
+	}
+	{
+		// 0x3f reads since the last dump (host format:
+		// R cycle voice value snapSeq keyOnSeq relSeq released src).
+		const u64 nRIn = __atomic_load_n(&m_nRIn, __ATOMIC_ACQUIRE);
+		char sChunkBuf[4096];
+		size_t nChunkLen = 0;
+		for (u64 i = m_nRDumped; i < nRIn; ++i)
+		{
+			const TTraceR& R = m_pRLog[i];
+			const int nLine = snprintf(sLine, sizeof sLine,
+				"R %llu %u %02x %llu %llu %llu %u %u\n",
+				static_cast<unsigned long long>(R.nCycle),
+				static_cast<unsigned>(R.nVoice),
+				static_cast<unsigned>(R.nValue),
+				static_cast<unsigned long long>(R.nSnapSeq),
+				static_cast<unsigned long long>(R.nKeyOnSeq),
+				static_cast<unsigned long long>(R.nRelSeq),
+				static_cast<unsigned>(R.bReleased),
+				static_cast<unsigned>(R.nSrc));
+			if (nLine < 0 || nChunkLen + static_cast<size_t>(nLine) >= sizeof sChunkBuf)
+			{
+				if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+					goto fail;
+				nChunkLen = 0;
+			}
+			memcpy(sChunkBuf + nChunkLen, sLine, static_cast<size_t>(nLine));
+			nChunkLen += static_cast<size_t>(nLine);
+		}
+		if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+			goto fail;
+		m_nRDumped = nRIn;
+	}
+	{
+		// Stuck-voice reports since the last dump:
+		// S cycle voice envelope release_cycle.
+		const u64 nStuckIn = __atomic_load_n(&m_nStuckIn, __ATOMIC_ACQUIRE);
+		for (u64 i = m_nStuckDumped; i < nStuckIn; ++i)
+		{
+			const TStuckVoice& S = m_pStuckLog[i];
+			snprintf(sLine, sizeof sLine, "S %llu %u %02x %llu\n",
+			         static_cast<unsigned long long>(S.nCycle),
+			         static_cast<unsigned>(S.nVoice),
+			         static_cast<unsigned>(S.nEnvelope),
+			         static_cast<unsigned long long>(S.nReleaseCycle));
+			if (!WriteLine(sLine))
+				goto fail;
+		}
+		m_nStuckDumped = nStuckIn;
+	}
+	{
+		// W writes in the frozen half's window (host format:
+		// W cycle addr data wseq), oldest first.
+		char sChunkBuf[4096];
+		size_t nChunkLen = 0;
+		for (u64 i = nWOut; i < nWIn; ++i)
+		{
+			const TTraceW& W = m_pWRing[nFrozen][i % WEntriesPerHalf];
+			const int nLine = snprintf(sLine, sizeof sLine,
+				"W %llu %04x %02x %llu\n",
+				static_cast<unsigned long long>(W.nCycle),
+				static_cast<unsigned>(W.nAddr),
+				static_cast<unsigned>(W.nData),
+				static_cast<unsigned long long>(W.nWSeq));
+			if (nLine < 0 || nChunkLen + static_cast<size_t>(nLine) >= sizeof sChunkBuf)
+			{
+				if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+					goto fail;
+				nChunkLen = 0;
+			}
+			memcpy(sChunkBuf + nChunkLen, sLine, static_cast<size_t>(nLine));
+			nChunkLen += static_cast<size_t>(nLine);
+		}
+		if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+			goto fail;
+		// The frozen half is consumed: mark it empty under the ring
+		// lock so the producer resumes it with full capacity.
+		m_RingLock.Acquire();
+		m_nWOut[nFrozen] = nWIn;
+		m_RingLock.Release();
+	}
+	{
+		// Received MIDI bytes since the last dump (hex, 32/line),
+		// in arrival order. If the producer lapped the 32 KiB ring
+		// since the last dump, only the last 32 KiB survive.
+		const u64 nMidiIn = __atomic_load_n(&m_nMidiIn, __ATOMIC_ACQUIRE);
+		u64 nStart = m_nMidiDumped;
+		if (nMidiIn - nStart > MidiRingBytes)
+			nStart = nMidiIn - MidiRingBytes;
+		char sChunkBuf[4096];
+		size_t nChunkLen = 0;
+		size_t nLineBytes = 0;
+		for (u64 i = nStart; i < nMidiIn; ++i)
+		{
+			const u8 nByte = m_pMidiRing[i % MidiRingBytes];
+			if (nLineBytes == 0)
+			{
+				const int nLine = snprintf(sLine, sizeof sLine, "M");
+				memcpy(sChunkBuf + nChunkLen, sLine, static_cast<size_t>(nLine));
+				nChunkLen += static_cast<size_t>(nLine);
+			}
+			const int nLine = snprintf(sLine, sizeof sLine, " %02x",
+			                           static_cast<unsigned>(nByte));
+			if (nChunkLen + static_cast<size_t>(nLine) >= sizeof sChunkBuf - 1)
+			{
+				if (!WriteText(sChunkBuf, nChunkLen))
+					goto fail;
+				nChunkLen = 0;
+			}
+			memcpy(sChunkBuf + nChunkLen, sLine, static_cast<size_t>(nLine));
+			nChunkLen += static_cast<size_t>(nLine);
+			if (++nLineBytes == 32)
+			{
+				memcpy(sChunkBuf + nChunkLen, "\n", 1);
+				nChunkLen += 1;
+				nLineBytes = 0;
+			}
+		}
+		if (nLineBytes > 0)
+		{
+			memcpy(sChunkBuf + nChunkLen, "\n", 1);
+			nChunkLen += 1;
+		}
+		if (nChunkLen > 0 && !WriteText(sChunkBuf, nChunkLen))
+			goto fail;
+		m_nMidiDumped = nMidiIn;
+	}
+	snprintf(sLine, sizeof sLine, "# --- end dump %llu ---\n",
+	         static_cast<unsigned long long>(m_nDumpCount + 1));
+	if (!WriteLine(sLine))
+		goto fail;
+	if (f_sync(&m_File) != FR_OK)
+	{
+		CDiagLog::Get().LogLine("mu50 trace sync failed");
+		goto fail;
+	}
+	++m_nDumpCount;
+	if (bFinal)
+		CloseFile();
+	return true;
+
+fail:
+	CDiagLog::Get().LogLine("mu50 trace write failed");
+	CloseFile();
+	return false;
+}
+
+u64 CMU50Trace::GetUartOverruns() const
+{
+	return __atomic_load_n(&m_nUartOverruns, __ATOMIC_RELAXED);
+}
+
+u64 CMU50Trace::GetSciOverruns() const
+{
+	return __atomic_load_n(&m_nSciOverruns, __ATOMIC_RELAXED);
+}
+
+u64 CMU50Trace::GetEnv0x3fReads() const
+{
+	return __atomic_load_n(&m_nREntries, __ATOMIC_RELAXED);
+}
+
+u64 CMU50Trace::GetWEntries() const
+{
+	return __atomic_load_n(&m_nWEntries, __ATOMIC_RELAXED);
+}

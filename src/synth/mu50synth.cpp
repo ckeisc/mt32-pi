@@ -33,6 +33,7 @@
 
 #include "config.h"
 #include "diaglog.h"
+#include "mu50trace.h"
 #include "lcd/ui.h"
 #include "synth/mu50synth.h"
 #include "synth/mu50h8.h"
@@ -516,6 +517,10 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 	if (m_pSynth)
 	{
 		const TWEvent Event{ nCycle, nAddr, nData };
+		// Pi-side trace (HOSTREPRO §5): every H8->SWP write, in
+		// firmware order, same fields as the host trace. No-op
+		// unless [mu50_trace] is enabled.
+		CMU50Trace::Get().LogSwpWrite(nCycle, nAddr, nData, m_nNextPublishSeq + 1);
 		// Pre-write shadow value (for the overlay target
 		// comparisons below: the shadow is updated next, so the
 		// old value must be captured here).
@@ -575,7 +580,9 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					libmu50::KeyOnStatus(Regs, Overlay.Status);
 					Overlay.nKeyOnSeq = nWriteSeq;
 					Overlay.nReleaseSeq = 0;
+					Overlay.nReleaseCycle = 0;
 					Overlay.bReleased = false;
+					Overlay.bStuckReported = false;
 				}
 			}
 			else if (nAddr < 0x800)
@@ -591,8 +598,12 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					// (EnvelopeBlock::decay_speed_w) -- the
 					// release. Record it so a read before the
 					// snapshot catches up reports DECAY, not
-					// the snapshot's pre-release mode.
+					// the snapshot's pre-release mode. The
+					// release cycle is the trace's stuck-voice
+					// clock: a voice still sounding 5 s after
+					// this write is a hang.
 					Overlay.nReleaseSeq = nWriteSeq;
+					Overlay.nReleaseCycle = nCycle;
 					Overlay.bReleased = true;
 				}
 				// A write to a register whose status byte the
@@ -786,17 +797,32 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 		// envelope byte to DECAY, keeping the snapshot's
 		// level bits. The sample-counter case never reaches
 		// here (it has no per-voice state to overlay).
+		// Pi-side trace (HOSTREPRO §5): the last-good fallback
+		// path reports src +3, as in the host trace.
+		bool bTraceLastGood = false;
 		auto OverlayState = [&](int nChan, int nSlot, u8 nSnapValue, u64 nSnapSeq) -> u8 {
 			const TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
+			u8 nRet; int nSrc;
 			if (Overlay.nKeyOnSeq > nSnapSeq)
 			{
-				if (nSlot == 1 && Overlay.bReleased)
-					return libmu50::DecayEnvelopeStatus(Overlay.Status[1]);
-				return Overlay.Status[nSlot];
+				if (nSlot == 1 && Overlay.bReleased) { nRet = libmu50::DecayEnvelopeStatus(Overlay.Status[1]); nSrc = 1; }
+				else { nRet = Overlay.Status[nSlot]; nSrc = 1; }
 			}
-			if (nSlot == 1 && Overlay.bReleased && Overlay.nReleaseSeq > nSnapSeq)
-				return libmu50::DecayEnvelopeStatus(nSnapValue);
-			return nSnapValue;
+			else if (nSlot == 1 && Overlay.bReleased && Overlay.nReleaseSeq > nSnapSeq)
+			{
+				nRet = libmu50::DecayEnvelopeStatus(nSnapValue); nSrc = 2;
+			}
+			else
+			{
+				nRet = nSnapValue; nSrc = 0;
+			}
+			// src 0=snapshot, 1=overlay-keyon, 2=overlay-release; +3 on the last-good path.
+			if (nSlot == 1 && nRet == 0x3f)
+				CMU50Trace::Get().LogEnvRead(m_pH8->cycles(), static_cast<u8>(nChan), nRet, nSnapSeq,
+				                             Overlay.nKeyOnSeq, Overlay.nReleaseSeq,
+				                             Overlay.bReleased,
+				                             static_cast<u8>(nSrc + (bTraceLastGood ? 3 : 0)));
+			return nRet;
 		};
 		// Seqlock read (Copilot review on PR #12): spin while the SWP
 		// thread is mid-write (odd seq) -- the writer's critical
@@ -862,6 +888,7 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 			}
 		}
 		// Retry bound hit: return state_r from the last-good copy
+		bTraceLastGood = true;
 		// rather than the echo. (If there is no last-good copy, no
 		// snapshot was ever published, so fall through to the echo
 		// below -- boot only.)
@@ -936,6 +963,11 @@ void CMU50Synth::DrainMidiStage()
 		{
 			if (m_pH8->queue_midi_byte(Stage.nB0))
 				++m_nDiagMidiQueued;
+			else
+				// Pi-side trace: a byte dropped at the H8 SCI queue
+				// (4096 B ring full) -- the key counter for the UART
+				// byte-loss hypothesis. No-op unless enabled.
+				CMU50Trace::Get().LogSciOverrun();
 		}
 		else if (Stage.nKind == 1)
 		{
@@ -1079,6 +1111,40 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	if (m_bLastPublishOk)
 		WakeSwpCore();
 	__atomic_store_n(&m_nPublishedCycles, m_pH8->cycles(), __ATOMIC_RELEASE);
+	// Pi-side trace (HOSTREPRO §5): the H8 SCI queue depth at each
+	// AdvanceH8, and the stuck-voice scan -- a voice still sounding
+	// 5 s after its release write is a hang. Audio thread only; the
+	// whole block is skipped unless the trace is enabled.
+	if (CMU50Trace::Get().IsEnabled() && m_pH8)
+	{
+		CMU50Trace::Get().LogSciDepth(m_pH8->MidiQueueDepth());
+		if (!m_bH8Halted)
+		{
+			const u64 nNow = m_pH8->cycles();
+			for (int nChan = 0; nChan < 32; ++nChan)
+			{
+				TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
+				if (!Overlay.bReleased || Overlay.bStuckReported)
+					continue;
+				if (nNow < Overlay.nReleaseCycle)
+					continue;
+				if (nNow - Overlay.nReleaseCycle < CMU50Trace::StuckThresholdCycles)
+					continue;
+				// Snapshot envelope byte (slot 1), raw read: a
+				// single byte is single-copy atomic on ARM; it may
+				// be one block stale, which is irrelevant against
+				// a 5 s threshold. 0x3f is max attenuation
+				// (silent); anything else is still sounding.
+				const u8 nEnv = m_StateSnapVoice[nChan][1];
+				if (nEnv != 0x3f)
+				{
+					Overlay.bStuckReported = true;
+					CMU50Trace::Get().LogStuckVoice(nNow, static_cast<u8>(nChan),
+					                                  nEnv, Overlay.nReleaseCycle);
+				}
+			}
+		}
+	}
 }
 
 void CMU50Synth::QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2)
@@ -1100,6 +1166,9 @@ void CMU50Synth::QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2)
 	for (size_t i = 0; i < nBytes; ++i)
 		if (m_pH8->queue_midi_byte(Bytes[i]))
 			++m_nDiagMidiQueued;
+		else
+			// Pi-side trace: a byte dropped at the H8 SCI queue.
+			CMU50Trace::Get().LogSciOverrun();
 }
 
 // Front end: the real Yamaha firmware on the H8 CPU port. Channel and
@@ -2022,6 +2091,11 @@ size_t CMU50Synth::Render(float* pOutBuffer, size_t nFrames)
 		memset(pOutBuffer, 0, nFrames * 2 * sizeof(float));
 		return nFrames;
 	}
+
+	// Pi-side trace (HOSTREPRO §5): the actual Render chunk size --
+	// the Pi's real nFrames distribution, which the host's uniform
+	// [128,512] model only guesses. No-op unless enabled.
+	CMU50Trace::Get().LogChunk(nFrames);
 
 	const bool bDiag = CDiagLog::Get().IsEnabled();
 	const u64 nStartUs = bDiag ? CTimer::Get()->GetClockTicks() : 0;

@@ -54,6 +54,9 @@ STUBINC := -I$(ROOT)/tests/host/stub
 # lcd/*) with host shims. The engine sources include those by bare
 # name, so include order is what selects the host build.
 ENGINC := $(STUBINC) -I$(ROOT)/include $(LIBINC)
+# Capture test: stub-capture comes before stub, so its write-capable
+# FatFs and settable CConfig shadow the shared read-only stubs.
+CAPTUREINC := -I$(ROOT)/tests/host/stub-capture $(ENGINC)
 
 LIBMU50 := $(ROOT)/external/mu50/src/synth.cpp \
            $(ROOT)/external/mu50/src/swp00_0277.cpp \
@@ -107,13 +110,33 @@ $(BUILD)/xg_render: xg_render.cpp $(ENGINE) | $(BUILD)
 $(BUILD)/meg_offsets: meg_offsets.cpp $(ENGINE) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ meg_offsets.cpp $(ENGINE)
 
-check: unit engine
+# Output capture (src/outputcapture.cpp, the exact shipping code):
+# ring + WAV header + start/stop state machine, no ROMs, ~6 s
+# (one 5 s idle wait). CAPTURE_TEST_DISABLED=1 runs the disabled
+# no-op path instead.
+$(BUILD)/capture_test: capture_test.cpp $(ROOT)/src/outputcapture.cpp \
+		stub-capture/fatfs/ff.h stub-capture/config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ capture_test.cpp $(ROOT)/src/outputcapture.cpp
+
+# MU50 Pi-side trace (src/mu50trace.cpp, the exact shipping code):
+# rings + dump triggers + auto-stop, no ROMs, ~19 s (four 2 s
+# cooldown waits + one 10 s auto-stop wait). The --disabled run
+# covers the disabled no-op path instead.
+$(BUILD)/trace_test: trace_test.cpp $(ROOT)/src/mu50trace.cpp \
+		stub-capture/fatfs/ff.h stub-capture/config.h stub/circle/serial.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ trace_test.cpp $(ROOT)/src/mu50trace.cpp
+
+check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
 	./$(BUILD)/swp00_0277
 	./$(BUILD)/keyon_test
 	./$(BUILD)/render_guards
 	./$(BUILD)/pr17110
+	./$(BUILD)/capture_test
+	CAPTURE_TEST_DISABLED=1 ./$(BUILD)/capture_test
+	./$(BUILD)/trace_test
+	./$(BUILD)/trace_test --disabled
 	./$(BUILD)/reg_scan
 	$(MAKE) render-check
 
