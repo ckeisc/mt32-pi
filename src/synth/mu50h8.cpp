@@ -927,6 +927,23 @@ u8 Mu50H8::sci_read(Sci &s, u32 off) {
         if (s.rx_fifo_head_ == s.rx_fifo_tail_)
           s.ssr &= (u8)~kSsrRdrf;
       }
+      // MIDI receive (Fix 2): keep the receive interrupt asserted
+      // while bytes remain. RXI is a pending bit: taking the
+      // interrupt clears it, and a second byte that arrived while
+      // it was already pending raised nothing new (the raise was a
+      // no-op on an already-set bit). Without this re-raise the
+      // remaining bytes sit unread until the next byte arrives.
+      // Real H8 hardware keeps requesting RXI while RDRF is set
+      // (level-triggered), so re-raising here matches the chip.
+      // When the buffer empties, clear the pending RXI so the
+      // firmware does not take a stale interrupt and re-read the
+      // same byte.
+      if (s.rx_fifo_head_ != s.rx_fifo_tail_) {
+        if (s.scr & kScrRie)
+          intc_raise(s.rxi);
+      } else {
+        intc_clear(s.rxi);
+      }
       return s.rdr; // CPU read does NOT clear RDRF (SSR-write does)
     default: return 0xff;
   }
@@ -974,6 +991,32 @@ void Mu50H8::sci_rx_done(Sci &s) {
   }
   s.rx_state = kStIdle;
   s.rx_clock_on = false;
+}
+
+// Test hooks for the SCI1 RXI re-raise (Fix 2); see mu50h8.h.
+void Mu50H8::dbg_sci1_inject_rx(u8 b) {
+  Sci &s = sci_[1];
+  const int next = (s.rx_fifo_tail_ + 1) & 255;
+  if (next == s.rx_fifo_head_) {
+    s.ssr |= kSsrOrer;
+  } else {
+    s.rx_fifo_[s.rx_fifo_tail_] = b;
+    s.rx_fifo_tail_ = next;
+    s.ssr |= kSsrRdrf;
+  }
+  if (s.scr & kScrRie) {
+    if (s.ssr & (kSsrOrer | kSsrFer | kSsrPer)) intc_raise(s.eri);
+    else intc_raise(s.rxi);
+  }
+}
+
+void Mu50H8::dbg_take_irq_for_test(int vector) {
+  taken_vector_ = (u32)vector;
+  interrupt_taken();
+}
+
+bool Mu50H8::dbg_sci1_rxi_pending() const {
+  return (intc_pending_ & ((u64)1 << sci_[1].rxi)) != 0;
 }
 
 void Mu50H8::sci_rx_step(Sci &s) {

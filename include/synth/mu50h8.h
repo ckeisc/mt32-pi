@@ -72,6 +72,20 @@ public:
   }
   // Test hook: write one byte through the bus (peripheral dispatch).
   void dbg_write8(u32 a, u8 v) { bus_write8(a, v); }
+  // Test hook: read one byte through the bus (peripheral dispatch).
+  u8 dbg_read8(u32 a) { return bus_read8(a); }
+  // Test hooks for the SCI1 RXI re-raise (Fix 2), used by
+  // tests/host/sci_test.cpp only. No CPU execution and no firmware
+  // needed; the baud-rate line driver is bypassed.
+  // dbg_sci1_inject_rx pushes a byte directly into SCI1's RX FIFO
+  // (as if received), sets RDRF, and raises RXI (or ERI on error)
+  // when RIE is enabled -- the sci_rx_done path without the line
+  // driver. dbg_take_irq_for_test simulates the CPU taking an
+  // interrupt vector (clears its pending bit, as interrupt_taken
+  // does). dbg_sci1_rxi_pending reads SCI1's RXI pending bit.
+  void dbg_sci1_inject_rx(u8 b);
+  void dbg_take_irq_for_test(int vector);
+  bool dbg_sci1_rxi_pending() const;
   // Snapshot of the 64 KiB work RAM (H8 0x200000-0x20FFFF) for the
   // Pi-side RAM-dump trace (H8TRACE §7). The pointer stays valid
   // for the H8's lifetime; the caller must be the audio thread

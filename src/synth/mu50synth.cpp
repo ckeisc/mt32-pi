@@ -47,6 +47,7 @@
 // reports errors via return values rather than exceptions.
 #include <libmu50/synth.hpp>
 #include <libmu50/keyon_status.hpp>
+#include <libmu50/envelope_shadow.hpp>
 
 LOGMODULE("mu50synth");
 
@@ -269,6 +270,9 @@ CMU50Synth::CMU50Synth(unsigned nSampleRate, float nGain, TMU50Resampler Resampl
 		m_SwpShadow[0x5c0 | nBase] = 0xff; // reg 0x2e glo
 		m_SwpShadow[0x5c1 | nBase] = 0xff; // reg 0x2f pan
 	}
+	// EnvelopeShadow (Fix 1): core-2 copy of the 32 voice envelopes.
+	// Created here so it exists before any firmware write or read.
+	m_pEnvelopeShadow = std::make_unique<libmu50::EnvelopeShadow>();
 }
 
 CMU50Synth::~CMU50Synth()
@@ -500,9 +504,20 @@ bool CMU50Synth::Initialize()
 	H8Hooks.log       = nullptr; // null in the engine (harness prints it)
 	m_pH8 = new mu50h8::Mu50H8(m_FirmwareROM.data(), H8Hooks);
 	m_pH8->reset();
+	// EnvelopeShadow (Fix 1): reset the core-2 envelope copy and
+	// its time base with the H8 (both start at cycle/sample 0).
+	if (m_pEnvelopeShadow)
+		m_pEnvelopeShadow->reset();
+	m_nShadowSample = 0;
+	m_nShadowAnchorCycle = 0;
 
 	LOGNOTE("MU50 H8 front end initialized: firmware %s",
 	        static_cast<const char*>(FirmwarePath));
+	// Fix markers (binary-visible in kernel8.img and in the boot
+	// log): EnvelopeShadow answers register-0x01 envelope reads
+	// from a core-2 copy, and the SCI RDR read re-raises RXI while
+	// bytes remain in the receive buffer.
+	LOGNOTE("MU50 fixes: EnvelopeShadow envelope status, SCI RXI re-raise");
 
 	CDiagLog::Get().LogLine("init synth=mu50 wave=ok firmware=%s h8=ok heap_free_low_kb=%u",
 	                        static_cast<const char*>(FirmwarePath),
@@ -604,6 +619,14 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					// sounding again).
 					if (CMU50Trace::Get().IsPairsEnabled())
 						PairKeyOn(nCycle, nChan);
+					// EnvelopeShadow (Fix 1): mirror the key-on
+					// into the core-2 envelope copy at this
+					// write's shadow sample, so a 0x01 envelope
+					// read right after the key-on answers from
+					// the copy instead of the stale snapshot.
+					if (m_pEnvelopeShadow)
+						m_pEnvelopeShadow->keyon(static_cast<int>(nChan),
+						                         static_cast<u32>(ShadowSampleForCycle(nCycle)));
 				}
 			}
 			else if (nAddr < 0x800)
@@ -612,6 +635,23 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 				const u8 nReg = static_cast<u8>(((nAddr >> 5) & 0x3e) | (nAddr & 1));
 				const unsigned nChan = (nAddr >> 1) & 0x1f;
 				TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
+				// EnvelopeShadow (Fix 1): mirror envelope-register
+				// writes into the core-2 copy at this write's
+				// shadow sample. Only the four envelope registers
+				// matter here; the other per-voice writes do not
+				// touch the envelope.
+				if (m_pEnvelopeShadow)
+				{
+					const u32 nShadowSample = static_cast<u32>(ShadowSampleForCycle(nCycle));
+					switch (nReg)
+					{
+					case 0x26: m_pEnvelopeShadow->attack_speed_w(static_cast<int>(nChan), nData, nShadowSample); break;
+					case 0x27: m_pEnvelopeShadow->attack_level_w(static_cast<int>(nChan), nData, nShadowSample); break;
+					case 0x28: m_pEnvelopeShadow->decay_speed_w(static_cast<int>(nChan), nData, nShadowSample); break;
+					case 0x29: m_pEnvelopeShadow->decay_level_w(static_cast<int>(nChan), nData, nShadowSample); break;
+					default: break;
+					}
+				}
 				if (nReg == 0x28 && (nData & 0x80))
 				{
 					// A decay speed write (reg 0x28) with bit
@@ -802,18 +842,33 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 	// thread must never read it. Register 0x01 is the state readback
 	// port (not a stored value): compute state_r from the latest
 	// published per-block snapshot, using the shadowed state address
-	// (m_SwpShadow[1] == control_regs[1]). Seqlock read: retry if the
-	// SWP thread is mid-write or the snapshot changed under us; fall
-	// back to the echo (shadow) if no snapshot exists yet. For every
-	// other address the pending-scan newest-wins first (reads are
-	// cold, single-address 0x001, always read-your-own-write); the
-	// audio-side shadow covers the case where the newest write was
-	// already drained (shadow == last written == live for
-	// side-effect-free control registers, and the firmware never reads
-	// any other address). A failed read returns 0, matching the
-	// harness stub behavior.
+	// (m_SwpShadow[1] == control_regs[1]) -- except the envelope
+	// slot, which answers from the EnvelopeShadow (Fix 1) instead
+	// of the snapshot, so a voice keyed on a moment ago reads as
+	// sounding rather than as the snapshot's pre-key-on 0x3F.
+	// Seqlock read: retry if the SWP thread is mid-write or the
+	// snapshot changed under us; fall back to the echo (shadow) if
+	// no snapshot exists yet. For every other address the
+	// pending-scan newest-wins first (reads are cold, single-address
+	// 0x001, always read-your-own-write); the audio-side shadow
+	// covers the case where the newest write was already drained
+	// (shadow == last written == live for side-effect-free control
+	// registers, and the firmware never reads any other address).
+	// A failed read returns 0, matching the harness stub behavior.
 	if (nAddr == 0x01)
 	{
+		// EnvelopeShadow (Fix 1): the envelope slot (state address
+		// >> 5 == 2) answers from the core-2 envelope copy,
+		// advanced to the exact moment of this read. The copy tracks
+		// the firmware's own writes, so it needs no snapshot and
+		// bypasses the seqlock below entirely. Filter, mixer glo /
+		// pan and the sample counter keep the snapshot + overlay
+		// path. m_pH8 is null only before Initialize (no firmware
+		// reads then); fall through to the snapshot path if so.
+		const u8 nStateAddr = m_SwpShadow[1];
+		const int nChan = nStateAddr & 0x1f;
+		if (m_pH8 && (nStateAddr >> 5) == 2)
+			return ShadowEnvelopeStatus(static_cast<unsigned>(nChan));
 		// Finding 3: apply the key-on overlay to one state_r
 		// byte. nSnapSeq is the publish sequence the snapshot
 		// reflects; nSlot is the voice-status slot (0 filter,
@@ -902,8 +957,6 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 			m_LastGoodCounter = nCounter;
 			m_nLastGoodBlockSeq = nBlockSeq;
 			m_bLastGoodValid = true;
-			const u8 nStateAddr = m_SwpShadow[1];
-			const int nChan = nStateAddr & 0x1f;
 			switch (nStateAddr >> 5)
 			{
 			case 0: return OverlayState(nChan, 0, Voice[nChan][0], nBlockSeq); // filter_status
@@ -922,8 +975,6 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 		// below -- boot only.)
 		if (m_bLastGoodValid)
 		{
-			const u8 nStateAddr = m_SwpShadow[1];
-			const int nChan = nStateAddr & 0x1f;
 			switch (nStateAddr >> 5)
 			{
 			case 0: return OverlayState(nChan, 0, m_LastGoodVoice[nChan][0], m_nLastGoodBlockSeq);
@@ -1217,6 +1268,45 @@ void CMU50Synth::PairNoteOff(u8 nChan, u8 nPitch, u64 nCycle)
 	++m_nPairOffCount;
 }
 
+// EnvelopeShadow helpers (Fix 1, audio thread only).
+u64 CMU50Synth::ShadowSampleForCycle(u64 nCycle) const
+{
+	// Shadow sample at the last AdvanceH8 publish, plus the H8
+	// cycles since that publish at 44100 samples per 10,000,000
+	// cycles. The anchor only moves at a publish, and a read or
+	// write inside the current block is always at or after the
+	// anchor cycle, so the delta is never negative (the clamp is
+	// a guard for a reset H8). Integer math: the delta is at most
+	// ~two blocks (~60k cycles), so delta * 44100 fits in u64.
+	if (nCycle <= m_nShadowAnchorCycle)
+		return m_nShadowSample;
+	return m_nShadowSample + (nCycle - m_nShadowAnchorCycle) * 44100ULL / 10000000ULL;
+}
+
+u8 CMU50Synth::ShadowEnvelopeStatus(unsigned nChan)
+{
+	// Advance this voice's envelope copy to the exact moment of
+	// the read, then answer from the copy. Keeps the 0x3f
+	// diagnostic (LogEnvRead) the overlay path had: a 0x3f here
+	// means the copy itself reports "already silent" for a voice
+	// the firmware just keyed on, which would be a shadow bug,
+	// not a snapshot lag. src 4 = envelope shadow (0 = snapshot,
+	// 1 = overlay key-on, 2 = overlay release, +3 = last-good).
+	const u64 nCycle = m_pH8 ? m_pH8->cycles() : 0;
+	const u8 nRet = m_pEnvelopeShadow ?
+		m_pEnvelopeShadow->envelope_status(static_cast<int>(nChan),
+		                                   static_cast<u32>(ShadowSampleForCycle(nCycle))) : 0;
+	if (nRet == 0x3f)
+	{
+		const TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
+		CMU50Trace::Get().LogEnvRead(nCycle, static_cast<u8>(nChan), nRet,
+		                             m_nStateSnapBlockSeq,
+		                             Overlay.nKeyOnSeq, Overlay.nReleaseSeq,
+		                             Overlay.bReleased, 4);
+	}
+	return nRet;
+}
+
 void CMU50Synth::PairKeyOn(u64 nCycle, unsigned nVoice)
 {
 	// A key-on trigger bit for this voice: it is the allocation
@@ -1451,6 +1541,17 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	// (parked SWP) has no block to render.
 	if (m_bLastPublishOk)
 		WakeSwpCore();
+	// EnvelopeShadow (Fix 1): bring all 32 envelope copies up to
+	// the end of this block and re-anchor the H8-cycle -> shadow
+	// sample map at this publish. The real chip renders this many
+	// samples for the block whether or not the publish was skipped
+	// (a skipped publish still renders silence), so the shadow
+	// advances by nNativeFrames either way; the anchor cycle is
+	// the H8 cycle at the publish.
+	m_nShadowSample += nNativeFrames;
+	if (m_pEnvelopeShadow)
+		m_pEnvelopeShadow->advance_all(static_cast<u32>(m_nShadowSample));
+	m_nShadowAnchorCycle = m_pH8->cycles();
 	__atomic_store_n(&m_nPublishedCycles, m_pH8->cycles(), __ATOMIC_RELEASE);
 	// Pi-side RAM dump, post-step (H8TRACE §7): the firmware has
 	// processed the bytes queued above (a B3 note-on's flag-set,

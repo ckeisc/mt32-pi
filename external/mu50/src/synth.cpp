@@ -5,6 +5,7 @@
 // live in Swp0277Core and the MEG tail in MegState.
 #include "libmu50/synth.hpp"
 #include "libmu50/keyon_status.hpp"
+#include "libmu50/envelope_shadow.hpp"
 #include "swp00_0277.hpp"
 #include "swp00_meg.hpp"
 
@@ -56,6 +57,88 @@ void KeyOnStatus(const KeyOnRegs& r, std::uint8_t out[5]) noexcept {
     out[2] = core.mixer_status_glo(0);
     out[3] = core.mixer_status_panl(0);
     out[4] = core.mixer_status_panr(0);
+}
+
+// EnvelopeShadow (envelope_shadow.hpp): core-2 copy of the 32 voice
+// envelopes. The Impl holds a private Swp0277Core and steps only its
+// envelope blocks, so the copy runs the core's OWN envelope code
+// (one source of truth, as with KeyOnStatus above) and cannot drift
+// from a hand transcription. The core's streaming/filter/mixer state
+// is never read and never rendered here -- only the envelope
+// registers, keyon() and envelope_status() are used. The drum
+// sample-end gap is deliberate: the shadow has no streaming state
+// and no ROM, so it cannot trigger the sample-end release (see the
+// header).
+struct EnvelopeShadow::Impl {
+    detail::Swp0277Core core;
+    // Sample each voice's envelope has been advanced to.
+    std::array<std::uint32_t, EnvelopeShadow::kChannels> advanced_to{};
+    // Sample advance_all() has reached (the block-end sample).
+    std::uint32_t sample = 0;
+
+    void advance_to(int chan, std::uint32_t to) noexcept {
+        const std::uint32_t from = advanced_to[static_cast<std::size_t>(chan)];
+        if (to <= from)
+            return;
+        core.step_envelope_range(chan, from, to);
+        advanced_to[static_cast<std::size_t>(chan)] = to;
+    }
+};
+
+EnvelopeShadow::EnvelopeShadow() : impl_(std::make_unique<Impl>()) {}
+EnvelopeShadow::~EnvelopeShadow() = default;
+EnvelopeShadow::EnvelopeShadow(EnvelopeShadow&&) noexcept = default;
+EnvelopeShadow& EnvelopeShadow::operator=(EnvelopeShadow&&) noexcept = default;
+
+void EnvelopeShadow::reset() noexcept {
+    impl_->core.reset();
+    impl_->advanced_to.fill(0);
+    impl_->sample = 0;
+}
+
+void EnvelopeShadow::keyon(int chan, std::uint32_t at) noexcept {
+    impl_->advance_to(chan, at);
+    impl_->core.keyon(chan);
+}
+
+void EnvelopeShadow::attack_speed_w(int chan, std::uint8_t v, std::uint32_t at) noexcept {
+    impl_->advance_to(chan, at);
+    impl_->core.set_attack_speed(chan, v);
+}
+
+void EnvelopeShadow::attack_level_w(int chan, std::uint8_t v, std::uint32_t at) noexcept {
+    impl_->advance_to(chan, at);
+    impl_->core.set_attack_level(chan, v);
+}
+
+void EnvelopeShadow::decay_speed_w(int chan, std::uint8_t v, std::uint32_t at) noexcept {
+    impl_->advance_to(chan, at);
+    impl_->core.set_decay_speed(chan, v);
+}
+
+void EnvelopeShadow::decay_level_w(int chan, std::uint8_t v, std::uint32_t at) noexcept {
+    impl_->advance_to(chan, at);
+    impl_->core.set_decay_level(chan, v);
+}
+
+std::uint8_t EnvelopeShadow::envelope_status(int chan, std::uint32_t at) noexcept {
+    impl_->advance_to(chan, at);
+    return impl_->core.envelope_status(chan);
+}
+
+void EnvelopeShadow::advance_all(std::uint32_t to) noexcept {
+    if (to <= impl_->sample)
+        return;
+    for (std::size_t chan = 0; chan < kChannels; ++chan) {
+        if (impl_->core.envelope_done(static_cast<int>(chan)))
+            continue; // finished: step() is a no-op for it
+        impl_->advance_to(static_cast<int>(chan), to);
+    }
+    impl_->sample = to;
+}
+
+std::uint32_t EnvelopeShadow::sample() const noexcept {
+    return impl_->sample;
 }
 
 namespace {

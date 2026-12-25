@@ -70,7 +70,8 @@ ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
 BUILD := build
 
 UNIT_BINS := $(BUILD)/smoke $(BUILD)/meg_state $(BUILD)/swp00_0277 \
-             $(BUILD)/keyon_test $(BUILD)/render_guards $(BUILD)/pr17110
+             $(BUILD)/keyon_test $(BUILD)/envelope_shadow_test \
+             $(BUILD)/render_guards $(BUILD)/pr17110
 ENGINE_BINS := $(BUILD)/reg_scan $(BUILD)/xg_render $(BUILD)/meg_offsets
 
 .PHONY: all unit engine check clean stress render-check
@@ -95,6 +96,14 @@ $(BUILD)/swp00_0277: swp00_0277.cpp $(ROOT)/external/mu50/src/swp00_0277.cpp | $
 
 $(BUILD)/keyon_test: keyon_test.cpp $(LIBMU50) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(LIBINC) -o $@ keyon_test.cpp $(LIBMU50)
+
+# EnvelopeShadow (Fix 1, libmu50::EnvelopeShadow): the core-2 envelope
+# copy answers exactly what a directly-stepped Swp0277Core would
+# answer at the read moment -- attack-start 0x3f, then sounding one
+# block on, 2000 seeded random register sets, advance_all, reset.
+# No ROMs, no MIDI fixtures.
+$(BUILD)/envelope_shadow_test: envelope_shadow_test.cpp $(LIBMU50) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(LIBINC) -o $@ envelope_shadow_test.cpp $(LIBMU50)
 
 $(BUILD)/render_guards: render_guards.cpp $(LIBMU50) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(LIBINC) -o $@ render_guards.cpp $(LIBMU50)
@@ -159,11 +168,22 @@ $(BUILD)/pairs_file_test: pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp \
 		stub-capture/fatfs/ff.h stub-capture/config.h stub/circle/serial.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp
 
-check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_test $(BUILD)/pairs_test $(BUILD)/pairs_file_test
+# SCI receive interrupt re-raise (Fix 2, src/synth/mu50h8.cpp): two
+# MIDI bytes arriving back-to-back are both delivered without waiting
+# for a third byte; RXI is re-raised while bytes remain and cleared
+# when the buffer empties. No CPU execution, no firmware ROM, no
+# MIDI fixtures. Links mu50h8.cpp alone (it references no trace or
+# synth symbols).
+$(BUILD)/sci_test: sci_test.cpp $(ROOT)/src/synth/mu50h8.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ sci_test.cpp $(ROOT)/src/synth/mu50h8.cpp
+
+check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_test $(BUILD)/pairs_test $(BUILD)/pairs_file_test $(BUILD)/sci_test
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
 	./$(BUILD)/swp00_0277
 	./$(BUILD)/keyon_test
+	./$(BUILD)/envelope_shadow_test
+	./$(BUILD)/sci_test
 	./$(BUILD)/render_guards
 	./$(BUILD)/pr17110
 	./$(BUILD)/capture_test
