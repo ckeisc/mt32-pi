@@ -14,9 +14,6 @@ typedef int FRESULT;
 #define FR_NO_FILE 4
 #define FR_DISK_ERR 1
 #define FA_READ 0x01
-#define FA_WRITE 0x02
-#define FA_CREATE_ALWAYS 0x08
-#define FA_OPEN_ALWAYS 0x10
 #define AM_DIR 0x10
 #define AM_HID 0x02
 #define AM_SYS 0x04
@@ -79,12 +76,7 @@ inline FRESULT f_closedir(DIR *pDir) {
   if (pDir->handle) { ffdir_close(pDir->handle); pDir->handle = nullptr; }
   return FR_OK;
 }
-inline FRESULT f_open(FIL *pFile, const char *pPath, BYTE nMode) {
-  // Read-only by design (this maps onto the ROM tree): any write
-  // mode fails, so a Drain under this stub reports the SD error
-  // instead of writing into the ROM tree. The ramdump_test never
-  // calls Drain; it reads the submitted slots back directly.
-  if (nMode & FA_WRITE) return FR_DISK_ERR;
+inline FRESULT f_open(FIL *pFile, const char *pPath, BYTE) {
   char local[1024];
   if (!ffstub::translate(pPath, local, sizeof local)) return FR_NO_FILE;
   pFile->fp = std::fopen(local, "rb");
@@ -100,14 +92,4 @@ inline FRESULT f_close(FIL *pFile) {
   pFile->fp = nullptr;
   return FR_OK;
 }
-// Write APIs: present only so the real mu50trace.cpp (ramdump_test)
-// compiles under this stub; all fail (read-only FS). The
-// write-capable stub-capture FatFs is what trace_test exercises.
-inline FRESULT f_write(FIL *, const void *, UINT, UINT *pWritten) {
-  if (pWritten) *pWritten = 0;
-  return FR_DISK_ERR;
-}
-inline FRESULT f_lseek(FIL *, FSIZE_t) { return FR_DISK_ERR; }
-inline FSIZE_t f_size(FIL *) { return 0; }
-inline FRESULT f_sync(FIL *) { return FR_DISK_ERR; }
 #endif

@@ -32,7 +32,6 @@
 
 #include "diaglog.h"
 #include "outputcapture.h"
-#include "mu50trace.h"
 #include "lcd/drivers/hd44780.h"
 #include "lcd/drivers/ssd1306.h"
 #include "lcd/ui.h"
@@ -285,7 +284,6 @@ bool CMT32Pi::Initialize(bool bSerialMIDIAvailable)
 	// Diagnostic log (no-op unless [diagnostics] enabled = on)
 	CDiagLog::Get().Initialize();
 	COutputCapture::Get().Initialize();
-	CMU50Trace::Get().Initialize();
 	CDiagLog::Get().LogLine("boot sample_rate=%u chunk_size=%u heap_free_low_kb=%u",
 	                        m_pConfig->AudioSampleRate, m_pConfig->AudioChunkSize,
 	                        static_cast<unsigned>(CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW) / 1024));
@@ -697,9 +695,7 @@ void CMT32Pi::UITask()
 	// capture: its file open/write/close all happen in its
 	// Drain(), on this core.
 	if (!(m_pLCD || bMisterEnabled || CDiagLog::Get().IsEnabled() ||
-	      COutputCapture::Get().IsEnabled() || CMU50Trace::Get().IsEnabled() ||
-	      CMU50Trace::Get().IsRamDumpEnabled() ||
-	      CMU50Trace::Get().IsPairsEnabled()))
+	      COutputCapture::Get().IsEnabled()))
 	{
 		m_bUITaskDone = true;
 		return;
@@ -732,32 +728,6 @@ void CMT32Pi::UITask()
 			LCDLog(TLCDLogType::Notice, "WAV saved: %us", CaptureOutcome.nSeconds);
 		else if (CaptureOutcome.Event == COutputCapture::TDrainEvent::Failed)
 			LCDLog(TLCDLogType::Warning, "WAV save failed!");
-
-		// Drain the MU50 Pi-side trace to SD. No-op when the trace
-		// is disabled. Returns dump events for the LCD: a dump
-		// written (with the trigger reason) or a dump failure.
-		// The notice fires only after the section is written and
-		// synced to the card.
-		const CMU50Trace::TDrainOutcome TraceOutcome =
-			CMU50Trace::Get().Drain(m_pMU50Synth != nullptr ?
-			                        m_pMU50Synth->SplitQueuesQuiescent() : true);
-		if (TraceOutcome.Event == CMU50Trace::TDrainEvent::Dumped)
-		{
-			if (TraceOutcome.nReasons & CMU50Trace::ReasonOverrun)
-				LCDLog(TLCDLogType::Notice, "Trace: overrun");
-			else if (TraceOutcome.nReasons & CMU50Trace::ReasonStuckVoice)
-				LCDLog(TLCDLogType::Notice, "Trace: stuck");
-			else if (TraceOutcome.nReasons & CMU50Trace::ReasonEnv0x3f)
-				LCDLog(TLCDLogType::Notice, "Trace: 0x3f");
-			else if (TraceOutcome.nReasons & CMU50Trace::ReasonRamDump)
-				LCDLog(TLCDLogType::Notice, "RAM dump saved");
-			else if (TraceOutcome.nReasons & CMU50Trace::ReasonPairs)
-				LCDLog(TLCDLogType::Notice, "Pair log saved");
-			else
-				LCDLog(TLCDLogType::Notice, "Trace saved");
-		}
-		else if (TraceOutcome.Event == CMU50Trace::TDrainEvent::Failed)
-			LCDLog(TLCDLogType::Warning, "Trace failed!");
 
 		// Update LCD
 		if (m_pLCD && (nTicks - m_nLCDUpdateTime) >= Utility::MillisToTicks(LCDUpdatePeriodMillis))
@@ -1148,7 +1118,6 @@ void CMT32Pi::OnShortMessage(u32 nMessage)
 		const bool bNoteOn = (nStatus & 0xF0) == 0x90 &&
 		                     ((nMessage >> 16) & 0xFF) > 0;
 		COutputCapture::Get().NoteActivity(bNoteOn);
-		CMU50Trace::Get().NoteActivity();
 	}
 
 	m_pCurrentSynth->HandleMIDIShortMessage(nMessage);
@@ -1170,7 +1139,6 @@ void CMT32Pi::OnSysExMessage(const u8* pData, size_t nSize)
 		if (m_pCurrentSynth == m_pMU50Synth)
 		{
 			COutputCapture::Get().NoteActivity(false);
-			CMU50Trace::Get().NoteActivity();
 		}
 		m_pCurrentSynth->HandleMIDISysExMessage(pData, nSize);
 	}
@@ -1448,19 +1416,12 @@ void CMT32Pi::UpdateMIDI()
 	u8 Buffer[MIDIRxBufferSize];
 
 	// Read MIDI messages from serial device or ring buffer
-	// (nMidiSource: 0 = serial UART, 1 = USB serial, 2 = MIDI ring
-	// buffer -- the trace's per-source byte counts).
-	u8 nMidiSource = 2;
 	if (m_bSerialMIDIEnabled)
-	{
 		nBytes = ReceiveSerialMIDI(Buffer, sizeof(Buffer));
-		nMidiSource = 0;
-	}
 	else if (m_pUSBSerialDevice)
 	{
 		const int nResult = m_pUSBSerialDevice->Read(Buffer, sizeof(Buffer));
 		nBytes = nResult > 0 ? static_cast<size_t>(nResult) : 0;
-		nMidiSource = 1;
 	}
 	else
 		nBytes = m_MIDIRxBuffer.Dequeue(Buffer, sizeof(Buffer));
@@ -1468,11 +1429,6 @@ void CMT32Pi::UpdateMIDI()
 	if (nBytes == 0)
 		return;
 
-	// Pi-side trace (HOSTREPRO §5): the raw bytes as received, so a
-	// lost note-off can be matched to a hanging voice. MU50-current
-	// gated; the trace class is a no-op unless enabled.
-	if (m_pCurrentSynth == m_pMU50Synth)
-		CMU50Trace::Get().LogMidiBytes(Buffer, nBytes, nMidiSource);
 
 	// Process MIDI messages
 	ParseMIDIBytes(Buffer, nBytes);
@@ -1509,11 +1465,6 @@ size_t CMT32Pi::ReceiveSerialMIDI(u8* pOutData, size_t nSize)
 	// Error
 	if (nResult < 0)
 	{
-		// Pi-side trace (HOSTREPRO §5): count the UART RX error
-		// even when SystemVerbose is off -- an overrun is the key
-		// counter for the UART byte-loss hypothesis, and the lost
-		// byte never reaches the diag counters.
-		CMU50Trace::Get().LogUartError(nResult);
 
 		if (m_pConfig->SystemVerbose)
 		{
@@ -1888,7 +1839,6 @@ void CMT32Pi::SwitchSynth(TSynth NewSynth)
 	if (pOldSynth == m_pMU50Synth && pNewSynth != m_pMU50Synth)
 	{
 		COutputCapture::Get().RequestStop();
-		CMU50Trace::Get().RequestStop();
 	}
 	if (pNewSynth == m_pMU50Synth && m_pMU50Synth != nullptr)
 		m_pMU50Synth->SplitActivate();

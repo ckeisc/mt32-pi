@@ -34,7 +34,6 @@ OBJS		:=	src/config.o \
 			src/synth/nukedsc55synth.o \
 			src/diaglog.o \
 			src/outputcapture.o \
-			src/mu50trace.o \
 			src/synth/soundfontsynth.o \
 			src/synth/mu50synth.o \
 			src/synth/mu50h8.o \

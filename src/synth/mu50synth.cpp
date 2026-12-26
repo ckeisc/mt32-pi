@@ -33,7 +33,6 @@
 
 #include "config.h"
 #include "diaglog.h"
-#include "mu50trace.h"
 #include "lcd/ui.h"
 #include "synth/mu50synth.h"
 #include "synth/mu50h8.h"
@@ -205,19 +204,6 @@ CMU50Synth::CMU50Synth(unsigned nSampleRate, float nGain, TMU50Resampler Resampl
 	  m_NativeRing{},
 	  m_PublishedBlocks{},
 	  m_MidiStage{},
-	  m_nRamDumpPreReason(0),
-	  m_nRamDumpPostReason(0),
-	  m_nRamDumpLastPeriodicUs(0),
-	  m_nRamDumpPeriodicCount(0),
-	  m_bRamDumpSeenNote(false),
-	  m_nRamDumpLastPanicCycle(0),
-	  m_PairPendingOn{},
-	  m_nPairOnIn(0),
-	  m_nPairOnOut(0),
-	  m_PairPendingOff{},
-	  m_nPairOffCount(0),
-	  m_PairAwaitSilence{},
-	  m_nPairDropped(0),
 	  m_nRingDrops(0),
 	  m_nWqFullWaits(0),
 	  m_nBlockWaits(0),
@@ -535,10 +521,6 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 	if (m_pSynth)
 	{
 		const TWEvent Event{ nCycle, nAddr, nData };
-		// Pi-side trace (HOSTREPRO §5): every H8->SWP write, in
-		// firmware order, same fields as the host trace. No-op
-		// unless [mu50_trace] is enabled.
-		CMU50Trace::Get().LogSwpWrite(nCycle, nAddr, nData, m_nNextPublishSeq + 1);
 		// Pre-write shadow value (for the overlay target
 		// comparisons below: the shadow is updated next, so the
 		// old value must be captured here).
@@ -597,18 +579,8 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
 					libmu50::KeyOnStatus(Regs, Overlay.Status);
 					Overlay.nKeyOnSeq = nWriteSeq;
-					Overlay.nKeyOnCycle = nCycle;
 					Overlay.nReleaseSeq = 0;
-					Overlay.nReleaseCycle = 0;
 					Overlay.bReleased = false;
-					Overlay.bStuckReported = false;
-					// Note-on/note-off pair log: this trigger is
-					// the voice allocation for the oldest
-					// unmatched note-on (FIFO order). Also clears
-					// any silence watch on the voice (it is
-					// sounding again).
-					if (CMU50Trace::Get().IsPairsEnabled())
-						PairKeyOn(nCycle, nChan);
 				}
 			}
 			else if (nAddr < 0x800)
@@ -624,20 +596,9 @@ void CMU50Synth::OnH8SwpWrite(u64 nCycle, u16 nAddr, u8 nData)
 					// (EnvelopeBlock::decay_speed_w) -- the
 					// release. Record it so a read before the
 					// snapshot catches up reports DECAY, not
-					// the snapshot's pre-release mode. The
-					// release cycle is the trace's stuck-voice
-					// clock: a voice still sounding 5 s after
-					// this write is a hang.
+					// the snapshot's pre-release mode.
 					Overlay.nReleaseSeq = nWriteSeq;
-					Overlay.nReleaseCycle = nCycle;
 					Overlay.bReleased = true;
-					// Note-on/note-off pair log: a release write
-					// for this voice. Matches the oldest pending
-					// note-off for it (or a -1 lookup whose
-					// (ch,pitch) this voice holds) and watches
-					// the voice for silence.
-					if (CMU50Trace::Get().IsPairsEnabled())
-						PairRelease(nCycle, nChan);
 				}
 				// A write to a register whose status byte the
 				// overlay reports clears that byte's done bit
@@ -830,12 +791,8 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 		// envelope byte to DECAY, keeping the snapshot's
 		// level bits. The sample-counter case never reaches
 		// here (it has no per-voice state to overlay).
-		// Pi-side trace (HOSTREPRO §5): the last-good fallback
-		// path reports src +3, as in the host trace.
-		bool bTraceLastGood = false;
 		auto OverlayState = [&](int nChan, int nSlot, u8 nSnapValue, u64 nSnapSeq) -> u8 {
 			const TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
-			u8 nRet; int nSrc;
 			// Key-on overlay uses >= (not >): when the snapshot
 			// sequence has just caught up to the key-on sequence
 			// (nKeyOnSeq == nSnapSeq), the snapshot still holds
@@ -845,28 +802,13 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 			// larger patch that kept a core-2 envelope copy.
 			if (Overlay.nKeyOnSeq >= nSnapSeq)
 			{
-				if (nSlot == 1 && Overlay.bReleased) { nRet = libmu50::DecayEnvelopeStatus(Overlay.Status[1]); nSrc = 1; }
-				else { nRet = Overlay.Status[nSlot]; nSrc = 1; }
+				if (nSlot == 1 && Overlay.bReleased)
+					return libmu50::DecayEnvelopeStatus(Overlay.Status[1]);
+				return Overlay.Status[nSlot];
 			}
-			else if (nSlot == 1 && Overlay.bReleased && Overlay.nReleaseSeq > nSnapSeq)
-			{
-				nRet = libmu50::DecayEnvelopeStatus(nSnapValue); nSrc = 2;
-			}
-			else
-			{
-				nRet = nSnapValue; nSrc = 0;
-			}
-			// src 0=snapshot, 1=overlay-keyon, 2=overlay-release; +3 on the last-good path.
-			// Log envelope reads in the "already silent" range, not
-			// just exactly 0x3f: the readings that kill a release
-			// are 0x38/0x3a/0x3b/0x3f (level >= 0x38), and logging
-			// only 0x3f missed the killing reads.
-			if (nSlot == 1 && libmu50::EnvelopeReadIsSilent(nRet))
-				CMU50Trace::Get().LogEnvRead(m_pH8->cycles(), static_cast<u8>(nChan), nRet, nSnapSeq,
-				                             Overlay.nKeyOnSeq, Overlay.nReleaseSeq,
-				                             Overlay.bReleased,
-				                             static_cast<u8>(nSrc + (bTraceLastGood ? 3 : 0)));
-			return nRet;
+			if (nSlot == 1 && Overlay.bReleased && Overlay.nReleaseSeq > nSnapSeq)
+				return libmu50::DecayEnvelopeStatus(nSnapValue);
+			return nSnapValue;
 		};
 		// Seqlock read (Copilot review on PR #12): spin while the SWP
 		// thread is mid-write (odd seq) -- the writer's critical
@@ -932,7 +874,6 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 			}
 		}
 		// Retry bound hit: return state_r from the last-good copy
-		bTraceLastGood = true;
 		// rather than the echo. (If there is no last-good copy, no
 		// snapshot was ever published, so fall through to the echo
 		// below -- boot only.)
@@ -1007,11 +948,6 @@ void CMU50Synth::DrainMidiStage()
 		{
 			if (m_pH8->queue_midi_byte(Stage.nB0))
 				++m_nDiagMidiQueued;
-			else
-				// Pi-side trace: a byte dropped at the H8 SCI queue
-				// (4096 B ring full) -- the key counter for the UART
-				// byte-loss hypothesis. No-op unless enabled.
-				CMU50Trace::Get().LogSciOverrun();
 		}
 		else if (Stage.nKind == 1)
 		{
@@ -1039,77 +975,6 @@ void CMU50Synth::DrainMidiStage()
 					if (!m_bSustain)
 						m_bSustainedNotes = false;
 				}
-				// Pi-side RAM dump (H8TRACE §7): the (ch-idx 1,
-				// pitch 59) B3 note-on / note-off and the panic
-				// request a work-RAM snapshot. The snapshot itself
-				// is taken in AdvanceH8 (pre/post step), so the
-				// RAM is read while the H8 is idle. Audio thread
-				// only; the trace gate keeps this to one branch
-				// when the ramdump is off.
-				if (CMU50Trace::Get().IsRamDumpEnabled())
-				{
-					const u8 nChan = nStatus & 0x0F;
-					// Any note-on arms the periodic fallback (5 s
-					// after the first note of the song), so a
-					// missed B3 trigger still leaves context
-					// snapshots -- the fallback must not depend
-					// on the B3 trigger it backs up.
-					if (nType == 0x90 && nData2 > 0)
-						m_bRamDumpSeenNote = true;
-					if (nType == 0x90 && nData2 > 0 && nChan == 1 && nData1 == 59)
-					{
-						// Note-on: post-step (the firmware sets
-						// the flag ~220 cycles after the key-on
-						// trigger, inside this block).
-						m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
-						                                       CMU50Trace::RamDumpNoteOn);
-					}
-					else if ((nType == 0x80 || (nType == 0x90 && nData2 == 0)) &&
-					         nChan == 1 && nData1 == 59)
-					{
-						// Note-off: pre-step (flag just before
-						// the scan) AND post-step (flag after
-						// the scan cleared it, if it did).
-						m_nRamDumpPreReason = static_cast<u8>(m_nRamDumpPreReason |
-						                                      CMU50Trace::RamDumpNoteOffPre);
-						m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
-						                                       CMU50Trace::RamDumpNoteOffPost);
-					}
-					else if (nType == 0xB0 && (nData1 == 120 || nData1 == 121 || nData1 == 123))
-					{
-						// Panic: post-step only, throttled to
-						// one per second of H8 cycles (the
-						// player sends it on all 16 channels).
-						// m_nRamDumpLastPanicCycle == 0 means
-						// "no panic yet" (the H8 has run the
-						// boot by the time any MIDI is drained,
-						// so cycles() is never 0 here).
-						const u64 nNow = m_pH8 ? m_pH8->cycles() : 0;
-						if (m_nRamDumpLastPanicCycle == 0 ||
-						    nNow - m_nRamDumpLastPanicCycle >= 10000000ULL)
-						{
-							m_nRamDumpLastPanicCycle = nNow;
-							m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
-							                                       CMU50Trace::RamDumpPanic);
-						}
-					}
-				}
-				// Pi-side note-on/note-off pair log ([mu50_pairs]):
-				// track each note's lifecycle. The gate keeps
-				// this to one branch when pairs are off. The
-				// note-on's voice is filled in when the key-on
-				// trigger W write follows (PairKeyOn); the
-				// note-off's table lookup runs here, while the
-				// H8 is idle and the table is stable.
-				if (CMU50Trace::Get().IsPairsEnabled())
-				{
-					const u8 nPairChan = nStatus & 0x0F;
-					const u64 nPairCycle = m_pH8 ? m_pH8->cycles() : 0;
-					if (nType == 0x90 && nData2 > 0)
-						PairNoteOn(nPairChan, nData1, nData2, nPairCycle);
-					else if (nType == 0x80 || (nType == 0x90 && nData2 == 0))
-						PairNoteOff(nPairChan, nData1, nPairCycle);
-				}
 			}
 			QueueMIDIMessageBytes(nStatus, nData1, nData2);
 			CSynthBase::HandleMIDIShortMessage(
@@ -1119,20 +984,6 @@ void CMU50Synth::DrainMidiStage()
 		else if (Stage.nKind == 2)
 		{
 			// AllSoundOff: CC 120 + CC 123 on every channel.
-			// Pi-side RAM dump: the panic equivalent -- a
-			// post-step snapshot, same 1 s throttle as the
-			// player's CC panic (see the kind-1 branch).
-			if (CMU50Trace::Get().IsRamDumpEnabled())
-			{
-				const u64 nNow = m_pH8 ? m_pH8->cycles() : 0;
-				if (m_nRamDumpLastPanicCycle == 0 ||
-				    nNow - m_nRamDumpLastPanicCycle >= 10000000ULL)
-				{
-					m_nRamDumpLastPanicCycle = nNow;
-					m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
-					                                       CMU50Trace::RamDumpPanic);
-				}
-			}
 			for (u8 nChannel = 0; nChannel < 16; ++nChannel)
 			{
 				QueueMIDIMessageBytes(static_cast<u8>(0xB0 | nChannel), 120, 0);
@@ -1142,219 +993,6 @@ void CMU50Synth::DrainMidiStage()
 			m_bSustain        = false;
 			m_bSustainedNotes = false;
 			CSynthBase::AllSoundOff();
-		}
-	}
-}
-
-void CMU50Synth::TakeRamDump(u8 nReason)
-{
-	// Audio thread only, H8 idle (called from AdvanceH8 pre/post
-	// step). The 64 KiB copy is the consistent snapshot; the trace
-	// owns the slot and the Drain (core 1) owns the SD write.
-	// No-op unless the ramdump is enabled (SubmitRamDump gates
-	// on it) or the H8 is gone.
-	if (!m_pH8 || nReason == 0)
-		return;
-	CMU50Trace::Get().SubmitRamDump(nReason, m_pH8->cycles(), m_pH8->GetWorkRAM());
-}
-
-// Note-on/note-off pair log ([mu50_pairs], diagnostic only).
-// Audio thread only; every method is a no-op unless pairs are
-// enabled (the callers gate on IsPairsEnabled(), and LogPair
-// gates again). The voice-table layout is H8TRACE §1 (base
-// 0x207e00, stride 152, channel at +0x78 stored as index+1,
-// pitch at +0x79, flag at +0x7f); the image offset is the H8
-// address minus 0x200000 (GetWorkRAM() returns ram_[]).
-
-s8 CMU50Synth::PairScanVoiceTable(const u8* pRam, u8 nChan, u8 nPitch)
-{
-	// The firmware's note-off scan, replicated (H8TRACE §2):
-	// voices 0->31, flag first, then channel, then pitch; stop
-	// at the first voice whose flag is set AND whose (channel,
-	// pitch) matches. The caller must hold the H8 idle (the RAM
-	// is stable) -- DrainMidiStage (before the step) or
-	// OnH8SwpWrite (inside the step's hook).
-	if (!pRam)
-		return -1;
-	const size_t nBase = 0x7e00;	// 0x207e00 - 0x200000
-	for (unsigned v = 0; v < 32; ++v)
-	{
-		const u8* pRec = pRam + nBase + v * 0x98;
-		if (pRec[0x7f] == 0)
-			continue;
-		if (pRec[0x78] != static_cast<u8>(nChan + 1))
-			continue;
-		if (pRec[0x79] != nPitch)
-			continue;
-		return static_cast<s8>(v);
-	}
-	return -1;
-}
-
-void CMU50Synth::PairNoteOn(u8 nChan, u8 nPitch, u8 nVel, u64 nCycle)
-{
-	// Queue the note-on; the voice is filled in when the key-on
-	// trigger W write follows (PairKeyOn, FIFO order). A full
-	// FIFO drops the oldest pending ON (counted): a burst of
-	// more than 64 note-ons in one window is not expected
-	// (E1M1's densest block is ~20), and the drop keeps the
-	// queue moving instead of wedging the audio thread.
-	if (m_nPairOnIn - m_nPairOnOut >= PairPendingOnCap)
-	{
-		++m_nPairOnOut;	// drop the oldest
-		++m_nPairDropped;
-	}
-	TPairPendingOn& Slot = m_PairPendingOn[m_nPairOnIn % PairPendingOnCap];
-	Slot.nChan = nChan;
-	Slot.nPitch = nPitch;
-	Slot.nVel = nVel;
-	Slot.nCycle = nCycle;
-	++m_nPairOnIn;
-}
-
-void CMU50Synth::PairNoteOff(u8 nChan, u8 nPitch, u64 nCycle)
-{
-	// The table lookup runs here, while the H8 is idle (the note
-	// was queued but not yet read): this is the voice the
-	// firmware's scan will find, unless an earlier message in
-	// this block changes the table first (the scan order is the
-	// same, so the common case is exact). A full list drops the
-	// entry (counted) rather than wedging.
-	if (m_nPairOffCount >= PairPendingOffCap)
-	{
-		++m_nPairDropped;
-		return;
-	}
-	TPairPendingOff& Slot = m_PairPendingOff[m_nPairOffCount];
-	Slot.nChan = nChan;
-	Slot.nPitch = nPitch;
-	Slot.nVoiceFound = m_pH8 ? PairScanVoiceTable(m_pH8->GetWorkRAM(), nChan, nPitch) : -1;
-	Slot.nCycle = nCycle;
-	++m_nPairOffCount;
-}
-
-void CMU50Synth::PairKeyOn(u64 nCycle, unsigned nVoice)
-{
-	// A key-on trigger bit for this voice: it is the allocation
-	// for the oldest unmatched note-on (the firmware processes
-	// MIDI in order). Clear any silence watch on the voice (it
-	// is sounding again). With no pending ON, the key-on has no
-	// matching note-on (drained before pairs were enabled, or a
-	// pending overflow) -- log it as an unmatched key-on
-	// (ch/pitch 255) so it is visible, not silently dropped.
-	m_PairAwaitSilence[nVoice].bActive = false;
-	if (m_nPairOnIn == m_nPairOnOut)
-	{
-		CMU50Trace::Get().LogPair(nCycle, CMU50Trace::PairOn, 255, 255, 0,
-		                          static_cast<s8>(nVoice), 0, 0);
-		return;
-	}
-	const TPairPendingOn& On = m_PairPendingOn[m_nPairOnOut % PairPendingOnCap];
-	CMU50Trace::Get().LogPair(nCycle, CMU50Trace::PairOn, On.nChan, On.nPitch,
-	                          On.nVel, static_cast<s8>(nVoice), 0, 0);
-	++m_nPairOnOut;
-}
-
-void CMU50Synth::PairRelease(u64 nCycle, unsigned nVoice)
-{
-	// A release W write (reg 0x28 bit 7) for this voice: match
-	// the oldest pending note-off for it. A -1 lookup also
-	// matches when this voice's table record holds the OFF's
-	// (ch,pitch) -- the drain-time scan can miss a voice whose
-	// flag was set by an earlier message in the same block, and
-	// the (ch,pitch) persists after release (only the flag is
-	// cleared), so the record identifies the voice. A release
-	// with no pending OFF (panic, or an OFF already emitted) is
-	// not a pair event and is ignored. The matched OFF is
-	// emitted with release_issued=1, and the voice is watched
-	// for silence.
-	for (size_t i = 0; i < m_nPairOffCount; ++i)
-	{
-		TPairPendingOff& Off = m_PairPendingOff[i];
-		bool bMatch = (Off.nVoiceFound == static_cast<s8>(nVoice));
-		if (!bMatch && Off.nVoiceFound == -1 && m_pH8)
-		{
-			const u8* pRam = m_pH8->GetWorkRAM();
-			const u8* pRec = pRam + 0x7e00 + nVoice * 0x98;
-			bMatch = (pRec[0x78] == static_cast<u8>(Off.nChan + 1) &&
-			          pRec[0x79] == Off.nPitch);
-		}
-		if (!bMatch)
-			continue;
-		CMU50Trace::Get().LogPair(Off.nCycle, CMU50Trace::PairOff, Off.nChan,
-		                          Off.nPitch, 0, Off.nVoiceFound, 1, nCycle);
-		TPairAwaitingSilence& Watch = m_PairAwaitSilence[nVoice];
-		Watch.bActive = true;
-		Watch.nChan = Off.nChan;
-		Watch.nPitch = Off.nPitch;
-		Watch.nReleaseCycle = nCycle;
-		// Compact the list (audio thread only; <= 64 entries).
-		for (size_t j = i + 1; j < m_nPairOffCount; ++j)
-			m_PairPendingOff[j - 1] = m_PairPendingOff[j];
-		--m_nPairOffCount;
-		return;
-	}
-}
-
-void CMU50Synth::PairAdvance(u64 nNow)
-{
-	// Post-step, once per block. (a) Emit OFF lines for pending
-	// note-offs whose release window passed with no release
-	// (release_issued=0). (b) Age out pending note-ons whose
-	// key-on never arrived (voice -1). (c) Scan released voices
-	// for silence. The window is PairWindowCycles (50 ms); the
-	// give-up is PairSilentGiveUpCycles (10 s).
-	for (size_t i = 0; i < m_nPairOffCount;)
-	{
-		const TPairPendingOff& Off = m_PairPendingOff[i];
-		if (nNow < Off.nCycle || nNow - Off.nCycle <= PairWindowCycles)
-		{
-			++i;
-			continue;
-		}
-		CMU50Trace::Get().LogPair(Off.nCycle, CMU50Trace::PairOff, Off.nChan,
-		                          Off.nPitch, 0, Off.nVoiceFound, 0, 0);
-		for (size_t j = i + 1; j < m_nPairOffCount; ++j)
-			m_PairPendingOff[j - 1] = m_PairPendingOff[j];
-		--m_nPairOffCount;
-	}
-	while (m_nPairOnIn > m_nPairOnOut)
-	{
-		const TPairPendingOn& On = m_PairPendingOn[m_nPairOnOut % PairPendingOnCap];
-		if (nNow < On.nCycle || nNow - On.nCycle <= PairWindowCycles)
-			break;
-		CMU50Trace::Get().LogPair(On.nCycle, CMU50Trace::PairOn, On.nChan,
-		                          On.nPitch, On.nVel, -1, 0, 0);
-		++m_nPairOnOut;
-	}
-	// Silence scan: the envelope byte is the SWP snapshot's slot
-	// 1, read raw (single byte, single-copy atomic on ARM; one
-	// block stale at most -- the stuck scan reads it the same
-	// way). Silence is DECAY_DONE (mode bits 0xc0) with level >=
-	// 0x800 (level bits >= 0x20): the terminal 0xff state, not
-	// the attack-start 0x3f (mode ATTACK, about to sound).
-	for (unsigned v = 0; v < 32; ++v)
-	{
-		TPairAwaitingSilence& Watch = m_PairAwaitSilence[v];
-		if (!Watch.bActive)
-			continue;
-		const u8 nEnv = m_StateSnapVoice[v][1];
-		if ((nEnv & 0xc0) == 0xc0 && (nEnv & 0x3f) >= 0x20)
-		{
-			CMU50Trace::Get().LogPair(nNow, CMU50Trace::PairSilent,
-			                          Watch.nChan, Watch.nPitch, 0,
-			                          static_cast<s8>(v), 0, 0);
-			Watch.bActive = false;
-		}
-		else if (nNow < Watch.nReleaseCycle ||
-		         nNow - Watch.nReleaseCycle > PairSilentGiveUpCycles)
-		{
-			// Still audible 10 s after the release: give up
-			// the watch (the stuck detector covers it as
-			// reason 0). Clearing also keeps a stale watch
-			// from firing a spurious SILENT in a later song
-			// for the old (ch,pitch).
-			Watch.bActive = false;
 		}
 	}
 }
@@ -1370,25 +1008,10 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	// SysEx bursts.
 	DrainMidiStage();
 
-	// Pi-side RAM dump, pre-step (H8TRACE §7): a (ch-idx 1, pitch
-	// 59) note-off was queued above but the firmware has not read
-	// it yet -- the flag state just before the note-off scan. The
-	// H8 is idle here (DrainMidiStage only queued bytes), so the
-	// copy is a consistent snapshot.
-	if (m_nRamDumpPreReason != 0)
-	{
-		TakeRamDump(m_nRamDumpPreReason);
-		m_nRamDumpPreReason = 0;
-	}
-
 	if (!m_pH8 || nNativeFrames == 0)
 	{
 		m_nLastAdvanceStartCycle = 0;
 		m_nLastAdvanceCycles      = 0;
-		// No step happened, so there is no distinct post-step
-		// state: drop the post request rather than duplicating
-		// the pre-step snapshot.
-		m_nRamDumpPostReason = 0;
 		return;
 	}
 
@@ -1468,105 +1091,6 @@ void CMU50Synth::AdvanceH8(size_t nNativeFrames)
 	if (m_bLastPublishOk)
 		WakeSwpCore();
 	__atomic_store_n(&m_nPublishedCycles, m_pH8->cycles(), __ATOMIC_RELEASE);
-	// Pi-side RAM dump, post-step (H8TRACE §7): the firmware has
-	// processed the bytes queued above (a B3 note-on's flag-set,
-	// a B3 note-off's scan, or the panic), so the snapshot is the
-	// flag state after. The periodic fallback (5 s after the first
-	// note-on) is decided here too, so a periodic request set in
-	// this block is taken in this block.
-	if (CMU50Trace::Get().IsRamDumpEnabled() && m_bRamDumpSeenNote &&
-	    m_nRamDumpPeriodicCount < 32)
-	{
-		const u64 nNowUs = CTimer::Get()->GetClockTicks();
-		if (m_nRamDumpLastPeriodicUs == 0)
-			m_nRamDumpLastPeriodicUs = nNowUs;
-		else if (nNowUs - m_nRamDumpLastPeriodicUs >= 5000000ULL)
-		{
-			m_nRamDumpLastPeriodicUs = nNowUs;
-			++m_nRamDumpPeriodicCount;
-			m_nRamDumpPostReason = static_cast<u8>(m_nRamDumpPostReason |
-			                                       CMU50Trace::RamDumpPeriodic);
-		}
-	}
-	if (m_nRamDumpPostReason != 0)
-	{
-		TakeRamDump(m_nRamDumpPostReason);
-		m_nRamDumpPostReason = 0;
-	}
-	// Pi-side trace (HOSTREPRO §5): the H8 SCI queue depth at each
-	// AdvanceH8, and the stuck-voice scan -- a voice still sounding
-	// 5 s after its release write is a hang. Audio thread only; the
-	// whole block is skipped unless the trace is enabled.
-	if (CMU50Trace::Get().IsEnabled() && m_pH8)
-	{
-		CMU50Trace::Get().LogSciDepth(m_pH8->MidiQueueDepth());
-		if (!m_bH8Halted)
-		{
-			const u64 nNow = m_pH8->cycles();
-			for (int nChan = 0; nChan < 32; ++nChan)
-			{
-				TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
-				if (Overlay.bStuckReported || Overlay.nKeyOnSeq == 0)
-					continue;
-				// Snapshot envelope byte (slot 1), raw read: a
-				// single byte is single-copy atomic on ARM; it may
-				// be one block stale, which is irrelevant against
-				// a 5 s threshold. The byte is (mode << 6) |
-				// (level >> 6), level an attenuation (0 = loudest,
-				// 0xfff = silent): 0x3f is the attack-start state
-				// (mode ATTACK, level at max -- silent for now,
-				// about to sound) and 0xff is a voice properly
-				// decayed to silence (mode DECAY_DONE, level at
-				// max). Only the level bits say whether the voice
-				// is audible: level < 0x800 (bits < 0x20) is
-				// sounding. The old `nEnv != 0x3f` test flagged
-				// every properly silenced voice as stuck (the
-				// Dec 25 Pi run's stuck=61 was mostly 0xff).
-				const u8 nEnv = m_StateSnapVoice[nChan][1];
-				if ((nEnv & 0x3f) >= 0x20)
-					continue;
-				if (Overlay.bReleased)
-				{
-					// Released: still sounding 5 s after the
-					// release write is a hang.
-					if (nNow < Overlay.nReleaseCycle)
-						continue;
-					if (nNow - Overlay.nReleaseCycle < CMU50Trace::StuckThresholdCycles)
-						continue;
-					Overlay.bStuckReported = true;
-					CMU50Trace::Get().LogStuckVoice(nNow, static_cast<u8>(nChan),
-					                                  nEnv, Overlay.nReleaseCycle,
-					                                  CMU50Trace::StuckReleased);
-				}
-				else
-				{
-					// Never released: keyed on 5 s ago and still
-					// audible -- the release never arrived (a
-					// note-off lost before the firmware, or the
-					// firmware never issued the release write).
-					// The old detector missed these entirely (it
-					// skipped !bReleased). E1M1's longest note
-					// is 0.80 s, so 5 s has a wide margin
-					// against a legitimately held note.
-					if (nNow < Overlay.nKeyOnCycle)
-						continue;
-					if (nNow - Overlay.nKeyOnCycle < CMU50Trace::StuckThresholdCycles)
-						continue;
-					Overlay.bStuckReported = true;
-					CMU50Trace::Get().LogStuckVoice(nNow, static_cast<u8>(nChan),
-					                                  nEnv, 0,
-					                                  CMU50Trace::StuckOrphaned);
-				}
-			}
-		}
-	}
-	// Note-on/note-off pair log: expire pending ONs/OFFs whose
-	// window passed and scan for released voices that decayed to
-	// silence. Audio thread only; gated by the pairs flag (the
-	// stuck-voice scan above is gated by the trace flag instead --
-	// the two are independent).
-	if (CMU50Trace::Get().IsPairsEnabled() && m_pH8)
-		PairAdvance(m_pH8->cycles());
 }
 
 void CMU50Synth::QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2)
@@ -1588,9 +1112,6 @@ void CMU50Synth::QueueMIDIMessageBytes(u8 nStatus, u8 nData1, u8 nData2)
 	for (size_t i = 0; i < nBytes; ++i)
 		if (m_pH8->queue_midi_byte(Bytes[i]))
 			++m_nDiagMidiQueued;
-		else
-			// Pi-side trace: a byte dropped at the H8 SCI queue.
-			CMU50Trace::Get().LogSciOverrun();
 }
 
 // Front end: the real Yamaha firmware on the H8 CPU port. Channel and
@@ -2411,13 +1932,6 @@ u64 CMU50Synth::GetStageDrops()
 	return __atomic_load_n(&m_nStageDrops, __ATOMIC_ACQUIRE);
 }
 
-u64 CMU50Synth::GetPairPendingDropped()
-{
-	// Audio thread only (read after Render, never concurrent
-	// with the audio thread in the host test).
-	return m_nPairDropped;
-}
-
 u64 CMU50Synth::GetRenderedEnqueued()
 {
 	return __atomic_load_n(&m_nRenderedEnqueued, __ATOMIC_ACQUIRE);
@@ -2520,11 +2034,6 @@ size_t CMU50Synth::Render(float* pOutBuffer, size_t nFrames)
 		memset(pOutBuffer, 0, nFrames * 2 * sizeof(float));
 		return nFrames;
 	}
-
-	// Pi-side trace (HOSTREPRO §5): the actual Render chunk size --
-	// the Pi's real nFrames distribution, which the host's uniform
-	// [128,512] model only guesses. No-op unless enabled.
-	CMU50Trace::Get().LogChunk(nFrames);
 
 	const bool bDiag = CDiagLog::Get().IsEnabled();
 	const u64 nStartUs = bDiag ? CTimer::Get()->GetClockTicks() : 0;

@@ -78,17 +78,4 @@ inline std::uint8_t DecayEnvelopeStatus(std::uint8_t env) noexcept {
     return static_cast<std::uint8_t>(0x80 | (env & 0x3f));
 }
 
-// Whether an envelope status byte reads as "already silent" to the
-// firmware, so a release for that voice would be skipped. The status
-// byte is (mode << 6) | (level >> 6); the low 6 bits are the
-// attenuation level, 0 = loudest, 0x3f = max attenuation (silent).
-// The readings that actually kill a release are not just 0x3f:
-// observed killing readings are 0x38, 0x3a, 0x3b and 0x3f (all level
-// >= 0x38). The trace logs reads in that range so it captures them.
-// The firmware's exact cutoff is still being pinned down; 0x38 is
-// the lowest observed killing level.
-inline bool EnvelopeReadIsSilent(std::uint8_t nStatus) noexcept {
-    return (nStatus & 0x3f) >= 0x38;
-}
-
 } // namespace libmu50

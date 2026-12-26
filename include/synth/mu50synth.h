@@ -125,15 +125,6 @@ public:
 	u64 GetRingDrops();
 	u64 GetBlockWaits();
 	u64 GetStageDrops();
-	// Pair-log pending overflows (audio thread only; the host
-	// test reads it after Render). 0 in a clean run.
-	u64 GetPairPendingDropped();
-	// Note-on/note-off pair-log windows ([mu50_pairs]): the
-	// release/key-on window (50 ms @ 10 MHz, covering the worst
-	// SCI backlog) and the silence-watch give-up (10 s @ 10 MHz).
-	// Public so the host test can check timing against them.
-	static constexpr u64 PairWindowCycles = 500000ULL;	// 50 ms @ 10 MHz
-	static constexpr u64 PairSilentGiveUpCycles = 100000000ULL;	// 10 s @ 10 MHz
 	u64 GetRenderedEnqueued();
 	u64 GetConsumed();
 	u64 GetUnderrunFrames(); // cumulative silence-inserted pulls
@@ -254,32 +245,6 @@ private:
 	// Drain the MIDI staging queue into SCI1 (split mode, audio
 	// thread only, called at each AdvanceH8).
 	void DrainMidiStage();
-
-	// Take one work-RAM snapshot (audio thread, H8 idle): copy the
-	// 64 KiB work RAM into the trace and clear the request. Called
-	// from AdvanceH8 pre-step (before the H8 runs) and post-step
-	// (after it ran). No-op unless the ramdump is enabled.
-	void TakeRamDump(u8 nReason);
-
-	// Note-on/note-off pair log (audio thread only; see the
-	// m_Pair* state above). PairNoteOn/PairNoteOff run in
-	// DrainMidiStage (H8 idle); PairKeyOn/PairRelease run in
-	// OnH8SwpWrite (during the H8 step); PairAdvance runs in
-	// AdvanceH8 post-step. All no-op unless pairs are enabled
-	// (the callers gate on IsPairsEnabled()).
-	void PairNoteOn(u8 nChan, u8 nPitch, u8 nVel, u64 nCycle);
-	void PairNoteOff(u8 nChan, u8 nPitch, u64 nCycle);
-	void PairKeyOn(u64 nCycle, unsigned nVoice);
-	void PairRelease(u64 nCycle, unsigned nVoice);
-	void PairAdvance(u64 nNow);
-	// The firmware's note-off scan, replicated on the Pi side
-	// (H8TRACE §2): first voice 0->31 with flag=1 AND matching
-	// (channel, pitch) in the work-RAM voice table (base 0x207e00,
-	// stride 152, channel at +0x78 stored as index+1, pitch at
-	// +0x79, flag at +0x7f). Returns the voice, or -1. The H8
-	// must be idle (call only from DrainMidiStage, before the
-	// step, or from OnH8SwpWrite, inside the step's hook).
-	s8 PairScanVoiceTable(const u8* pRam, u8 nChan, u8 nPitch);
 
 	// Queue one short message's bytes into SCI1 RX (Nuked byte-length
 	// rules: 2 bytes for 0xC0/0xD0 channel messages, 3 otherwise;
@@ -493,11 +458,8 @@ private:
 	struct TVoiceOverlay
 	{
 		u64 nKeyOnSeq = 0; // publish seq of the key-on's block; 0 = none
-		u64 nKeyOnCycle = 0; // H8 cycle of the key-on trigger write; 0 = none
 		u64 nReleaseSeq = 0; // publish seq of the last release write
-		u64 nReleaseCycle = 0; // H8 cycle of the last release write
 		bool bReleased = false; // a release write came after the key-on
-		bool bStuckReported = false; // the trace already fired for this release
 		u8 Status[5] = {}; // filter, envelope, glo, panl, panr
 	};
 	TVoiceOverlay m_VoiceOverlay[32];
@@ -561,96 +523,6 @@ private:
 		u8 nB2;
 	};
 	mu50spsc::TSpscQueue<TMidiStage, 1024> m_MidiStage;
-	// Pi-side RAM-dump triggers (H8TRACE §7): the (ch-idx 1, pitch
-	// 59) B3 note-on / note-off and the song-end panic request a
-	// snapshot of the H8 work RAM, taken in AdvanceH8. Pre-step:
-	// the note-off is queued but the firmware has not read it (the
-	// flag just before the scan). Post-step: the firmware has
-	// processed the queued bytes (the flag after the scan). Audio
-	// thread only; DrainMidiStage sets them, AdvanceH8 consumes
-	// them. Bitmask of CMU50Trace::RamDump* reason bits.
-	u8 m_nRamDumpPreReason;
-	u8 m_nRamDumpPostReason;
-	// Periodic fallback: a post-step snapshot every 5 s of wall
-	// time after the first note-on, so a missed MIDI trigger still
-	// leaves context snapshots. Capped at 32 per boot so a long
-	// session cannot crowd out the B3 dumps (the trace cap is 128
-	// total).
-	u64 m_nRamDumpLastPeriodicUs;
-	unsigned m_nRamDumpPeriodicCount;
-	bool m_bRamDumpSeenNote;
-	// Panic throttle: the player sends CC120/121/123 on all 16
-	// channels (48 messages); only the first of a burst requests
-	// a snapshot (1 s of H8 cycles between panic requests).
-	u64 m_nRamDumpLastPanicCycle;
-	// Note-on/note-off pair log (RAMDUMP_RESULT §3; [mu50_pairs]
-	// diagnostic, no sound-path change): tracks each MIDI note
-	// from note-on (voice allocated at the key-on trigger) through
-	// note-off (table lookup + release write) to silence after
-	// the release, so a lost note-off can be traced to its exact
-	// step. Audio thread only (DrainMidiStage / OnH8SwpWrite /
-	// AdvanceH8); the trace (CMU50Trace::LogPair) owns the ring
-	// and the SD write, so nothing here touches SD. The gate is
-	// a single IsPairsEnabled() branch when pairs are off.
-	//   Pending ON (FIFO): a note-on drained but not yet matched
-	//   to its key-on trigger W write (addr 0x08-0x0b). Matched
-	//   in FIFO order (the firmware processes MIDI in order, so
-	//   key-ons follow note-ons in the same order). Aged out
-	//   after PairWindowCycles with voice -1 (key-on never
-	//   observed).
-	//   Pending OFF (compacted list): a note-off drained, with
-	//   the voice the table lookup would find (scanned at drain
-	//   time, H8 idle: first flag=1 AND matching (ch,pitch),
-	//   0->31 -- the firmware's own scan order; -1 = none).
-	//   Resolved when a release W write (reg 0x28 bit 7) for
-	//   that voice is seen (then the OFF line is emitted with
-	//   release_issued=1 and the voice is watched for silence),
-	//   or when PairWindowCycles pass with no release (emitted
-	//   with release_issued=0). A release for a voice with no
-	//   pending OFF (panic, or an OFF already emitted) is not a
-	//   pair event and is ignored here.
-	//   Awaiting silence (per voice): a voice released via a
-	//   matched OFF, watched for the envelope reaching silence
-	//   (DECAY_DONE + level >= 0x800). Cleared on the SILENT
-	//   line, on re-key (the voice is stolen), or after
-	//   PairSilentGiveUpCycles still audible (the stuck detector
-	//   covers that case as reason 0).
-	//   PairWindowCycles (50 ms @ 10 MHz) covers the worst SCI
-	//   backlog (a dense burst of ~60 bytes is ~19 ms at 31250
-	//   baud) with margin; a genuinely lost release/key-on never
-	//   arrives, so the window only delays the verdict, it does
-	//   not change it. (The constants live in the public section
-	//   so the host test can check timing against them.)
-	static constexpr size_t PairPendingOnCap = 64;
-	static constexpr size_t PairPendingOffCap = 64;
-	struct TPairPendingOn
-	{
-		u8 nChan;	// MIDI channel index
-		u8 nPitch;
-		u8 nVel;
-		u64 nCycle;	// H8 cycle at drain
-	};
-	struct TPairPendingOff
-	{
-		u8 nChan;
-		u8 nPitch;
-		s8 nVoiceFound;	// table lookup result (-1 = none)
-		u64 nCycle;	// H8 cycle at drain
-	};
-	struct TPairAwaitingSilence
-	{
-		bool bActive;
-		u8 nChan;
-		u8 nPitch;
-		u64 nReleaseCycle;
-	};
-	TPairPendingOn m_PairPendingOn[PairPendingOnCap];
-	size_t m_nPairOnIn;	// next write index (monotonic, mod cap)
-	size_t m_nPairOnOut;	// next read index (monotonic, mod cap)
-	TPairPendingOff m_PairPendingOff[PairPendingOffCap];
-	size_t m_nPairOffCount;	// entries in use (compacted, audio only)
-	TPairAwaitingSilence m_PairAwaitSilence[32];	// per voice
-	u64 m_nPairDropped;	// pending overflows (ON FIFO / OFF list full)
 	// Cross-thread counters (M2/M3 diag names): __atomic access
 	// everywhere. Plain u64 fields + builtins, no <atomic>, so this
 	// header stays Circle-compatible. Ring drops must stay 0 and

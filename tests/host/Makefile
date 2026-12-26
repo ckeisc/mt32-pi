@@ -64,8 +64,7 @@ LIBMU50 := $(ROOT)/external/mu50/src/synth.cpp \
 ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
           $(ROOT)/src/synth/mu50h8.cpp \
           $(LIBMU50) \
-          $(ROOT)/tests/host/stub/ffdir.cpp \
-          $(ROOT)/tests/host/stub/mu50trace_stub.cpp
+          $(ROOT)/tests/host/stub/ffdir.cpp
 
 BUILD := build
 
@@ -119,46 +118,6 @@ $(BUILD)/capture_test: capture_test.cpp $(ROOT)/src/outputcapture.cpp \
 		stub-capture/fatfs/ff.h stub-capture/config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ capture_test.cpp $(ROOT)/src/outputcapture.cpp
 
-# MU50 Pi-side trace (src/mu50trace.cpp, the exact shipping code):
-# rings + dump triggers + auto-stop, no ROMs, ~19 s (four 2 s
-# cooldown waits + one 10 s auto-stop wait). The --disabled run
-# covers the disabled no-op path instead.
-$(BUILD)/trace_test: trace_test.cpp $(ROOT)/src/mu50trace.cpp \
-		stub-capture/fatfs/ff.h stub-capture/config.h stub/circle/serial.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ trace_test.cpp $(ROOT)/src/mu50trace.cpp
-
-# MU50 RAM-dump trigger (src/synth/mu50synth.cpp + the exact shipping
-# src/mu50trace.cpp, no stub): the (ch-idx 1, pitch 59) note-on /
-# note-off / panic requests the right snapshots with the right
-# voice-28 flag values, in ramdump-only mode. Needs the MU50 ROMs
-# like reg_scan. ~5 s.
-RAMDUMP_ENGINE := $(ROOT)/src/synth/mu50synth.cpp \
-          $(ROOT)/src/synth/mu50h8.cpp \
-          $(LIBMU50) \
-          $(ROOT)/tests/host/stub/ffdir.cpp \
-          $(ROOT)/src/mu50trace.cpp
-
-$(BUILD)/ramdump_test: ramdump_test.cpp $(RAMDUMP_ENGINE) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ ramdump_test.cpp $(RAMDUMP_ENGINE)
-
-# MU50 note-on/note-off pair log (src/synth/mu50synth.cpp + the
-# exact shipping src/mu50trace.cpp, no stub): every note-on logs a
-# P ON line with the allocated voice, every note-off a P OFF line
-# with the table lookup's voice and the release outcome, a released
-# voice a P SILENT line, and a note-off with no matching voice a
-# P OFF line with voice_found=-1 and release_issued=0, in
-# pairs-only mode. Needs the MU50 ROMs like ramdump_test. ~25 s
-# (10 s boot lead-in + up to 15 s waiting for the release decay).
-$(BUILD)/pairs_test: pairs_test.cpp $(RAMDUMP_ENGINE) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ pairs_test.cpp $(RAMDUMP_ENGINE)
-
-# MU50 pair-log file output (src/mu50trace.cpp WritePairs + Drain,
-# the exact shipping code): the P lines land in mu50-trace.log in
-# the exact text formats, in pairs-only mode, no ROMs. ~1 s.
-$(BUILD)/pairs_file_test: pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp \
-		stub-capture/fatfs/ff.h stub-capture/config.h stub/circle/serial.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp
-
 # SCI receive interrupt re-raise (Fix 2, src/synth/mu50h8.cpp): two
 # MIDI bytes arriving back-to-back are both delivered without waiting
 # for a third byte; RXI is re-raised while bytes remain and cleared
@@ -168,7 +127,7 @@ $(BUILD)/pairs_file_test: pairs_file_test.cpp $(ROOT)/src/mu50trace.cpp \
 $(BUILD)/sci_test: sci_test.cpp $(ROOT)/src/synth/mu50h8.cpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ sci_test.cpp $(ROOT)/src/synth/mu50h8.cpp
 
-check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_test $(BUILD)/pairs_test $(BUILD)/pairs_file_test $(BUILD)/sci_test
+check: unit engine $(BUILD)/capture_test $(BUILD)/sci_test
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
 	./$(BUILD)/swp00_0277
@@ -178,12 +137,6 @@ check: unit engine $(BUILD)/capture_test $(BUILD)/trace_test $(BUILD)/ramdump_te
 	./$(BUILD)/pr17110
 	./$(BUILD)/capture_test
 	CAPTURE_TEST_DISABLED=1 ./$(BUILD)/capture_test
-	./$(BUILD)/trace_test
-	./$(BUILD)/trace_test --disabled
-	./$(BUILD)/ramdump_test
-	./$(BUILD)/pairs_test
-	./$(BUILD)/pairs_file_test
-	./$(BUILD)/pairs_file_test --disabled
 	./$(BUILD)/reg_scan
 	$(MAKE) render-check
 

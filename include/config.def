@@ -139,18 +139,6 @@ BEGIN_SECTION(output_capture)
 CFG(enabled,			bool,				OutputCaptureEnabled,		false						)
 END_SECTION
 
-BEGIN_SECTION(mu50_trace)
-CFG(enabled,			bool,				MU50TraceEnabled,		false						)
-END_SECTION
-
-BEGIN_SECTION(mu50_ramdump)
-CFG(enabled,			bool,				MU50RamDumpEnabled,		false						)
-END_SECTION
-
-BEGIN_SECTION(mu50_pairs)
-CFG(enabled,			bool,				MU50PairsEnabled,		false						)
-END_SECTION
-
 #undef BEGIN_SECTION
 #undef CFG
 #undef END_SECTION

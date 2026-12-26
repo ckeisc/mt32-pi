@@ -48,20 +48,16 @@ Circle build, no cross toolchain.
 - `stub/` -- Circle-API shims the engine tier needs (copied from
   the mu50-dualsplit host harnesses' engstub; test support, not
   firmware code).
-- `stub-capture/` -- shims for the capture/trace tests: a
+- `stub-capture/` -- shims for the capture test: a
   write-capable FatFs over stdio (maps `SD:/<name>` onto
   `$MU50_CAPTURE_TEST_DIR/<name>`), a settable `CConfig` (the
-  `OutputCaptureEnabled` / `MU50TraceEnabled` flags), and the
+  `OutputCaptureEnabled` flag), and the
   shared Circle stubs they build on. Separate from `stub/`, whose
   FatFs is read-only and maps `SD:/` onto the ROM tree.
 - `capture_test.cpp` -- host test for the MU50 output capture
   (`src/outputcapture.cpp`, the exact shipping code): ring + WAV
   header + start/stop state machine, no ROMs, ~6 s. Runs under
   `make check`, in both modes (enabled + `CAPTURE_TEST_DISABLED=1`).
-- `trace_test.cpp` -- host test for the MU50 Pi-side trace
-  (`src/mu50trace.cpp`, the exact shipping code): rings + dump
-  triggers + auto-stop, no ROMs, ~19 s. Runs under `make check`,
-  in both modes (enabled + `--disabled`).
 
 ## Build and run
 
