@@ -33,6 +33,7 @@ OBJS		:=	src/config.o \
 			src/synth/mt32synth.o \
 			src/synth/nukedsc55synth.o \
 			src/diaglog.o \
+			src/outputcapture.o \
 			src/synth/soundfontsynth.o \
 			src/synth/mu50synth.o \
 			src/synth/mu50h8.o \

@@ -54,6 +54,9 @@ STUBINC := -I$(ROOT)/tests/host/stub
 # lcd/*) with host shims. The engine sources include those by bare
 # name, so include order is what selects the host build.
 ENGINC := $(STUBINC) -I$(ROOT)/include $(LIBINC)
+# Capture test: stub-capture comes before stub, so its write-capable
+# FatFs and settable CConfig shadow the shared read-only stubs.
+CAPTUREINC := -I$(ROOT)/tests/host/stub-capture $(ENGINC)
 
 LIBMU50 := $(ROOT)/external/mu50/src/synth.cpp \
            $(ROOT)/external/mu50/src/swp00_0277.cpp \
@@ -107,13 +110,35 @@ $(BUILD)/xg_render: xg_render.cpp $(ENGINE) | $(BUILD)
 $(BUILD)/meg_offsets: meg_offsets.cpp $(ENGINE) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ meg_offsets.cpp $(ENGINE)
 
-check: unit engine
+# Output capture (src/outputcapture.cpp, the exact shipping code):
+# ring + WAV header + start/stop state machine, no ROMs. Time is
+# controlled via the stub-clock offset hook (no real sleeps), so
+# the 5 s / 60 s waits and the clock-wrap placement are instant
+# and the test runs in ~1 s. CAPTURE_TEST_DISABLED=1 runs the
+# disabled no-op path instead.
+$(BUILD)/capture_test: capture_test.cpp $(ROOT)/src/outputcapture.cpp \
+		stub-capture/fatfs/ff.h stub-capture/config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ capture_test.cpp $(ROOT)/src/outputcapture.cpp
+
+# SCI receive interrupt re-raise (Fix 2, src/synth/mu50h8.cpp): two
+# MIDI bytes arriving back-to-back are both delivered without waiting
+# for a third byte; RXI is re-raised while bytes remain and cleared
+# when the buffer empties. No CPU execution, no firmware ROM, no
+# MIDI fixtures. Links mu50h8.cpp alone (it references no trace or
+# synth symbols).
+$(BUILD)/sci_test: sci_test.cpp $(ROOT)/src/synth/mu50h8.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ sci_test.cpp $(ROOT)/src/synth/mu50h8.cpp
+
+check: unit engine $(BUILD)/capture_test $(BUILD)/sci_test
 	./$(BUILD)/smoke
 	./$(BUILD)/meg_state
 	./$(BUILD)/swp00_0277
 	./$(BUILD)/keyon_test
+	./$(BUILD)/sci_test
 	./$(BUILD)/render_guards
 	./$(BUILD)/pr17110
+	./$(BUILD)/capture_test
+	CAPTURE_TEST_DISABLED=1 ./$(BUILD)/capture_test
 	./$(BUILD)/reg_scan
 	$(MAKE) render-check
 

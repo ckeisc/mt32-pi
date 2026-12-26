@@ -489,6 +489,11 @@ bool CMU50Synth::Initialize()
 
 	LOGNOTE("MU50 H8 front end initialized: firmware %s",
 	        static_cast<const char*>(FirmwarePath));
+	// Fix markers (binary-visible in kernel8.img and in the boot
+	// log): the SCI RDR read re-raises RXI while bytes remain in
+	// the receive buffer, and the key-on overlay keeps the predicted
+	// loudness for one more block (>= instead of >).
+	LOGNOTE("MU50 fixes: SCI RXI re-raise, key-on overlay >=");
 
 	CDiagLog::Get().LogLine("init synth=mu50 wave=ok firmware=%s h8=ok heap_free_low_kb=%u",
 	                        static_cast<const char*>(FirmwarePath),
@@ -788,7 +793,14 @@ u8 CMU50Synth::OnH8SwpRead(u16 nAddr)
 		// here (it has no per-voice state to overlay).
 		auto OverlayState = [&](int nChan, int nSlot, u8 nSnapValue, u64 nSnapSeq) -> u8 {
 			const TVoiceOverlay& Overlay = m_VoiceOverlay[nChan];
-			if (Overlay.nKeyOnSeq > nSnapSeq)
+			// Key-on overlay uses >= (not >): when the snapshot
+			// sequence has just caught up to the key-on sequence
+			// (nKeyOnSeq == nSnapSeq), the snapshot still holds
+			// the pre-key-on value, so the predicted (overlay)
+			// loudness stays in use for one more block, until
+			// the note has properly started. This replaces the
+			// larger patch that kept a core-2 envelope copy.
+			if (Overlay.nKeyOnSeq >= nSnapSeq)
 			{
 				if (nSlot == 1 && Overlay.bReleased)
 					return libmu50::DecayEnvelopeStatus(Overlay.Status[1]);

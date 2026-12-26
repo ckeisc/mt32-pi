@@ -31,6 +31,7 @@
 #include <strings.h>
 
 #include "diaglog.h"
+#include "outputcapture.h"
 #include "lcd/drivers/hd44780.h"
 #include "lcd/drivers/ssd1306.h"
 #include "lcd/ui.h"
@@ -282,6 +283,7 @@ bool CMT32Pi::Initialize(bool bSerialMIDIAvailable)
 
 	// Diagnostic log (no-op unless [diagnostics] enabled = on)
 	CDiagLog::Get().Initialize();
+	COutputCapture::Get().Initialize();
 	CDiagLog::Get().LogLine("boot sample_rate=%u chunk_size=%u heap_free_low_kb=%u",
 	                        m_pConfig->AudioSampleRate, m_pConfig->AudioChunkSize,
 	                        static_cast<unsigned>(CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW) / 1024));
@@ -689,8 +691,11 @@ void CMT32Pi::UITask()
 	// ring (item B): LogLine() only enqueues, and the SD write
 	// happens here in Drain(). Without this, a no-LCD / no-MiSTer
 	// build would never drain the ring and LogLine would drop
-	// every line once it filled.
-	if (!(m_pLCD || bMisterEnabled || CDiagLog::Get().IsEnabled()))
+	// every line once it filled. The same holds for output
+	// capture: its file open/write/close all happen in its
+	// Drain(), on this core.
+	if (!(m_pLCD || bMisterEnabled || CDiagLog::Get().IsEnabled() ||
+	      COutputCapture::Get().IsEnabled()))
 	{
 		m_bUITaskDone = true;
 		return;
@@ -707,6 +712,22 @@ void CMT32Pi::UITask()
 		// diagnostics are disabled. Runs every iteration so a
 		// queued line reaches the card within one loop pass.
 		CDiagLog::Get().Drain();
+
+		// Drain the MU50 output-capture ring to SD. No-op when
+		// output capture is disabled. Returns capture lifecycle
+		// events for the LCD: recording start, WAV saved (with
+		// the length in seconds), or a save failure. The saved
+		// notice fires only after the file is closed and the
+		// header patched.
+		const COutputCapture::TDrainOutcome CaptureOutcome =
+			COutputCapture::Get().Drain(m_pMU50Synth != nullptr ?
+			                            m_pMU50Synth->SplitQueuesQuiescent() : true);
+		if (CaptureOutcome.Event == COutputCapture::TDrainEvent::Started)
+			LCDLog(TLCDLogType::Notice, "Recording MU50...");
+		else if (CaptureOutcome.Event == COutputCapture::TDrainEvent::Saved)
+			LCDLog(TLCDLogType::Notice, "WAV saved: %us", CaptureOutcome.nSeconds);
+		else if (CaptureOutcome.Event == COutputCapture::TDrainEvent::Failed)
+			LCDLog(TLCDLogType::Warning, "WAV save failed!");
 
 		// Update LCD
 		if (m_pLCD && (nTicks - m_nLCDUpdateTime) >= Utility::MillisToTicks(LCDUpdatePeriodMillis))
@@ -819,6 +840,16 @@ void CMT32Pi::AudioTask()
 		// bit-transparent below its ceiling, and needs no
 		// per-song tuning.
 		m_Limiter.Process(FloatBuffer, nFrames);
+
+		// MU50 output capture tap: post-limiter PCM, exactly what
+		// the DAC conversion below sees. Gated on MU50 being the
+		// current synth, so no other engine's audio can enter
+		// the file. PushFrames is a no-op unless a capture is
+		// recording (and drops, counted, rather than blocking
+		// when its ring is full); the audio thread never touches
+		// the SD card.
+		if (m_pCurrentSynth == m_pMU50Synth)
+			COutputCapture::Get().PushFrames(FloatBuffer, nFrames, bReversedStereo);
 
 		// Periodic limiter diag, same interval style as the synth
 		// window lines: limited frames in the interval, and the
@@ -1076,6 +1107,19 @@ void CMT32Pi::OnShortMessage(u32 nMessage)
 	if ((nMessage & 0xFF) < 0xF0)
 		LEDOn();
 
+	// MU50 output capture: musical activity while MU50 is the
+	// current synth. A note-on starts a capture; any channel or
+	// system-common message (status < 0xF8) refreshes the idle
+	// timer. Real-time messages (0xF8-0xFF) are keep-alives, not
+	// activity, and must not keep a finished song's file open.
+	if (m_pCurrentSynth == m_pMU50Synth && (nMessage & 0xFF) < 0xF8)
+	{
+		const u8 nStatus = nMessage & 0xFF;
+		const bool bNoteOn = (nStatus & 0xF0) == 0x90 &&
+		                     ((nMessage >> 16) & 0xFF) > 0;
+		COutputCapture::Get().NoteActivity(bNoteOn);
+	}
+
 	m_pCurrentSynth->HandleMIDIShortMessage(nMessage);
 
 	// Wake from power saving mode if necessary
@@ -1089,7 +1133,15 @@ void CMT32Pi::OnSysExMessage(const u8* pData, size_t nSize)
 
 	// If we don't consume the SysEx message, forward it to the synthesizer
 	if (!ParseCustomSysEx(pData, nSize))
+	{
+		// MU50 output capture: a forwarded SysEx is musical
+		// activity (a song's setup dump, not a keep-alive).
+		if (m_pCurrentSynth == m_pMU50Synth)
+		{
+			COutputCapture::Get().NoteActivity(false);
+		}
 		m_pCurrentSynth->HandleMIDISysExMessage(pData, nSize);
+	}
 
 	// Wake from power saving mode if necessary
 	Awaken();
@@ -1377,6 +1429,7 @@ void CMT32Pi::UpdateMIDI()
 	if (nBytes == 0)
 		return;
 
+
 	// Process MIDI messages
 	ParseMIDIBytes(Buffer, nBytes);
 
@@ -1412,6 +1465,7 @@ size_t CMT32Pi::ReceiveSerialMIDI(u8* pOutData, size_t nSize)
 	// Error
 	if (nResult < 0)
 	{
+
 		if (m_pConfig->SystemVerbose)
 		{
 			const char* pErrorString;
@@ -1778,6 +1832,14 @@ void CMT32Pi::SwitchSynth(TSynth NewSynth)
 	// worker (on timeout it unparks and proceeds).
 	if (pOldSynth == m_pMU50Synth && m_pMU50Synth != nullptr)
 		m_pMU50Synth->SplitDeactivate();
+	// MU50 output capture: switching away from MU50 ends the
+	// capture at once (the AudioTask tap is also gated on MU50
+	// being current, so no other synth's audio can enter the
+	// file). The file is finalized by the UI task's next Drain().
+	if (pOldSynth == m_pMU50Synth && pNewSynth != m_pMU50Synth)
+	{
+		COutputCapture::Get().RequestStop();
+	}
 	if (pNewSynth == m_pMU50Synth && m_pMU50Synth != nullptr)
 		m_pMU50Synth->SplitActivate();
 }

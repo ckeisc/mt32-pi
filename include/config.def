@@ -135,6 +135,10 @@ CFG(enabled,			bool,				DiagnosticsEnabled,			false						)
 CFG(interval_seconds,	int,				DiagnosticsIntervalSeconds,	5							)
 END_SECTION
 
+BEGIN_SECTION(output_capture)
+CFG(enabled,			bool,				OutputCaptureEnabled,		false						)
+END_SECTION
+
 #undef BEGIN_SECTION
 #undef CFG
 #undef END_SECTION
