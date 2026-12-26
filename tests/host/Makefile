@@ -111,9 +111,11 @@ $(BUILD)/meg_offsets: meg_offsets.cpp $(ENGINE) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(ENGINC) -pthread -o $@ meg_offsets.cpp $(ENGINE)
 
 # Output capture (src/outputcapture.cpp, the exact shipping code):
-# ring + WAV header + start/stop state machine, no ROMs, ~6 s
-# (one 5 s idle wait). CAPTURE_TEST_DISABLED=1 runs the disabled
-# no-op path instead.
+# ring + WAV header + start/stop state machine, no ROMs. Time is
+# controlled via the stub-clock offset hook (no real sleeps), so
+# the 5 s / 60 s waits and the clock-wrap placement are instant
+# and the test runs in ~1 s. CAPTURE_TEST_DISABLED=1 runs the
+# disabled no-op path instead.
 $(BUILD)/capture_test: capture_test.cpp $(ROOT)/src/outputcapture.cpp \
 		stub-capture/fatfs/ff.h stub-capture/config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(CAPTUREINC) -pthread -o $@ capture_test.cpp $(ROOT)/src/outputcapture.cpp
